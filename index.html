@@ -1301,6 +1301,44 @@ function itWhyChart(c, V){
   mk('cItWhy', 'bar', {labels:ys.map(String), datasets:ds}, baseOpts({stacked:true, tipExtra:{footer: its => `合計 ${bigS(W.tot[its[0].dataIndex])}`}}));
   const lg = $('#itWhyLg'); if (lg) lg.innerHTML = legendHtml([...top.map((o, k) => [o.b, cols[k]]), ...(ds.length > top.length ? [['其他', css('--s6')]] : [])]);
 }
+/* 單一規格：歷年金額（依顏色／組合分色）＋高峰年和最近一年比較 */
+function spChart(c, V, o, k){
+  const id = 'cSp' + k; if (!document.getElementById(id) || document.getElementById(id).dataset.done) return;
+  const W = itWhyData(c, V), ys = W.ys, yi = new Map(ys.map((y, i) => [y, i]));
+  /* 和上面「為什麼變化」表同一套算法：依年度欄、不含版費／模具費／折讓 */
+  const P = itPrep(), tot = ys.map(() => 0), gm = new Map();
+  for (const r of P.rows){
+    if (r.c !== c.id || r.b !== o.base) continue; const K = P.keys[r.k], i = yi.get(r.y); if (i == null || K.kind === 'F' || K.kind === 'A') continue;
+    const gk = (K.kind === 'S' || K.kind === 'P') ? (r.part ? 'A|' + r.part + '|' : K.kind === 'P' ? 'C|' : 'L|') + K.color : '其他';
+    const it = o.its.find(x => x.k === gk), n = it ? it.name : '其他';
+    let g = gm.get(n); if (!g){ g = {n, a:ys.map(() => 0)}; gm.set(n, g); }
+    g.a[i] += r.a; tot[i] += r.a;
+  }
+  const gs = [...gm.values()].filter(g => g.n !== '其他').sort((x, y) => isum(y.a, v => v) - isum(x.a, v => v));
+  const top = gs.slice(0, 6), rest = ys.map((y, i) => tot[i] - top.reduce((s, g) => s + g.a[i], 0));
+  const cols = ['--s1', '--s2', '--s3', '--s4', '--s5', '--warn'].map(css);
+  const ds = top.map((g, j) => barDs(g.n, g.a, cols[j], {stack:'s'}));
+  if (rest.some(v => Math.abs(v) >= 1)) ds.push(barDs('其他', rest, css('--s6'), {stack:'s'}));
+  mk(id, 'bar', {labels:ys.map(String), datasets:ds}, baseOpts({stacked:true, tipExtra:{footer: its => `合計 ${bigS(tot[its[0].dataIndex])}`}}));
+  document.getElementById(id).dataset.done = '1';
+  const lg = document.getElementById('spLg' + k); if (lg) lg.innerHTML = legendHtml([...top.map((g, j) => [g.n, cols[j]]), ...(ds.length > top.length ? [['其他', css('--s6')]] : [])]);
+  // 文字說明：高峰年 vs 最近一年
+  const last = ys.length - 1; let pk = 0; tot.forEach((v, i) => { if (v > tot[pk]) pk = i; });
+  const sq = (W.sp.find(x => x.b === o.base) || {}).q || [];
+  const first = ys.find((y, i) => tot[i] > 0);
+  let t = `<b>${esc(o.base)}</b>：${first} 年開始買，累計 ${bigS(isum(tot, v => v))}。`;
+  if (pk === last) t += `${ys[last]} 年是最高峰（${bigS(tot[last])}）。`;
+  else {
+    const d = tot[last] - tot[pk], qa = sq[pk] || 0, qb = sq[last] || 0;
+    t += `最高峰 ${ys[pk]} 年 ${bigS(tot[pk])}，${ys[last]} 年 ${bigS(tot[last])}，<span class="${d < 0 ? 'down' : 'up'}">${sgn(d)}</span>`;
+    if (tot[last] <= 0.5) t += `；${fmtM(o.last)} 之後沒再下單`;
+    else if (qa > 0 && qb > 0){ const dq = qb / qa - 1, dp = (tot[last] / qb) / (tot[pk] / qa) - 1;
+      t += `；數量${dq < 0 ? '減少' : '增加'} ${pct(Math.abs(dq))}（${nf0.format(qa)} → ${nf0.format(qb)}）${Math.abs(dp) >= .05 ? `，單價${dp < 0 ? '下降' : '上升'} ${pct(Math.abs(dp))}` : ''}`; }
+    t += '。';
+  }
+  if (o.its.length > 1) t += ` 下面依顏色／組合分色。`;
+  const sm = document.getElementById('spSum' + k); if (sm) sm.innerHTML = `<p style="margin:0 0 8px">${t}</p>`;
+}
 function itCustDetail(c, V){
   killCharts();
   const ord = ['疑似跑掉', '逾期未回單', '只買一次', '新品觀察中', '正常回單', '客戶停賣', '產品停產'];
@@ -1324,12 +1362,13 @@ function itCustDetail(c, V){
     ${itWhyHtml(c, V)}
     ${card('各規格下單時間軸', `<div class="tw" style="max-height:720px"><table class="sticky1 tlT"><thead><tr><th class="l">規格</th><th class="l tlc">${tlAxis(V)}</th><th class="l">狀態</th><th>次數</th><th>平均週期</th><th>距今</th><th>年均金額</th><th class="l">第一次</th><th class="l">最後</th></tr></thead><tbody id="itTb">${sp.map((o, k) =>
       `<tr class="clk" data-k="${k}"><td class="l"><b style="font-weight:600">${esc(o.base)}</b> <span class="mut" style="font-size:12px">${o.its.length} 組</span></td><td class="tlc">${tlSvg(o, V, maxA)}</td><td class="l"><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start">${lifePill(o.st)}${o.why === '客戶銷量減少' ? '<span class="pill pCs">客戶銷量減少</span>' : ''}${itConfCell(o)}${o.inv && o.inv.length ? `<span class="note" style="font-size:13.5px!important">庫存 ${invCell(o)}</span>` : ''}</div></td><td>${o.n}</td><td>${cycTxt(o)}</td><td>${o.since} 個月</td><td>${inum(o.annual)}</td><td class="l">${fmtM(o.first)}${o.censored ? '<span class="mut"> 起</span>' : ''}</td><td class="l">${fmtM(o.last)}</td></tr>` +
+      `<tr class="sub spch" data-p="${k}" hidden><td colspan="9" class="l" style="white-space:normal;padding:12px 14px 16px"><div id="spSum${k}"></div>${cvH('cSp' + k, 230)}<div id="spLg${k}"></div></td></tr>` +
       o.its.map(i => `<tr class="sub" data-p="${k}" hidden><td class="l" style="white-space:normal;min-width:240px"><b style="font-weight:600">${esc(i.name)}</b><br><span class="mut" style="font-size:12px">${[...i.names.values()].slice(0, 4).map(K => esc(K.disp) + (K.old ? '（舊編碼）' : '')).join('<br>') + (i.names.size > 4 ? `<br>等 ${i.names.size} 個` : '')}</span></td><td class="tlc">${tlSvg(i, V, maxA, true)}</td><td class="l"><div style="display:flex;flex-direction:column;gap:3px;align-items:flex-start">${lifePill(i.st)}${invGroupCell(i, o)}</div></td><td>${i.n}</td><td>${cycTxt(i)}</td><td>${i.since} 個月</td><td>${inum(i.annual)}</td><td class="l">${fmtM(i.first)}</td><td class="l">${fmtM(i.last)}</td></tr>`).join('')).join('')}</tbody></table></div>`,
       '每個點是一次下單（點越大金額越大），虛線圈是照平均週期「應該回單」的時間。點規格可以展開：單品依顏色＋牙徑分組（舊編號、新編號顏色和牙徑一樣算同一組），同型號的 PR46 套組算同一組（品名寫法、中英文不同都一樣）。')}`;
   itWhyChart(c, V);
   mk('cItCh', 'bar', {labels:ys.map(String), datasets:[barDs('', hist, css('--accent'), {maxBarThickness:34})]}, baseOpts({}));
   const cc = $('#itCustConf'); if (cc) cc.onclick = e => confirmClick(e, '#itTb'); bindCAlias();
-  $('#itTb').onclick = e => { if (itConfClick(e, V)) return; const tr = e.target.closest('tr.clk'); if (!tr) return; const open = tr.classList.toggle('open'); document.querySelectorAll(`#itTb tr[data-p="${tr.dataset.k}"]`).forEach(x => x.hidden = !open); };
+  $('#itTb').onclick = e => { if (itConfClick(e, V)) return; const tr = e.target.closest('tr.clk'); if (!tr) return; const open = tr.classList.toggle('open'); document.querySelectorAll(`#itTb tr[data-p="${tr.dataset.k}"]`).forEach(x => x.hidden = !open); if (open) spChart(c, V, sp[+tr.dataset.k], +tr.dataset.k); };
 }
 
 function itFirst(V){
