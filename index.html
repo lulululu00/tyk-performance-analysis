@@ -799,11 +799,25 @@ async function itFetch(pass){
 async function itLoad(pass){
   if (IT.loading) return; IT.loading = true; IT.err = '';
   try{ IT.data = await itFetch(pass); IT.P = null; IT.cache.clear(); }catch(e){ IT.err = e.message; }
+  if (!IV.rows && !IV.loading) ivLoad();   // 品項分析的庫存改用最新的庫存檔
   IT.loading = false; if (S.tab === 'item' || S.custPage) render();
 }
 /* 合併後的客戶編號、各客戶每個品項／規格的購買年度 */
+/* 庫存檔 rows → 型號 → [顏色, 牙徑, 數量, 最後出庫, 進貨日, 區域]（同型號＋顏色＋牙徑合併） */
+function invFromRows(rows){
+  const g = new Map(), m = {};
+  for (const r of rows){
+    const q = +String(r[4] ?? '').replace(/,/g, ''); if (!(q > 0)) continue;
+    const b = String(r[1] || '').trim().split(/[-\s(（]/)[0].toUpperCase(); if (!b) continue;
+    let c = String(r[8] || '').trim(); if (c.length > 1 && c.endsWith('色')) c = c.slice(0, -1);
+    const nk = String(r[11] || '').replace(/\D/g, '').slice(0, 2), k = b + '\u0001' + c + '\u0001' + nk;
+    let e = g.get(k); if (!e){ e = [c, nk, 0, '', '', []]; g.set(k, e); (m[b] = m[b] || []).push(e); }
+    e[2] += q; if ((r[13] || '') > e[3]) e[3] = r[13]; if (r[15] && (!e[4] || r[15] < e[4])) e[4] = r[15]; if (r[5] && !e[5].includes(r[5])) e[5].push(r[5]);
+  }
+  return m;
+}
 function itPrep(){
-  const sig = JSON.stringify(S.merge) + JSON.stringify(S.itAlias || {}) + JSON.stringify(S.itCAlias || {});
+  const sig = JSON.stringify(S.merge) + JSON.stringify(S.itAlias || {}) + JSON.stringify(S.itCAlias || {}) + '|' + (IV.rows ? IV.updated : '');
   if (IT.P && IT.P.sig === sig) return IT.P;
   const keys = IT.data.keys.map(([disp, base, kind, old, color]) => ({disp, base:itBase(base), kind, old:!!old, color:color || ''}));
   /* 只套用在單一客戶的型號合併：itCAlias「客戶|原型號」→ 算成的型號 */
@@ -817,7 +831,9 @@ function itPrep(){
   for (const r of rows){ if (r.a <= 0) continue; const K = keys[r.k]; if (K.kind === 'F' || K.kind === 'A') continue; add(hk, r.c + '|' + r.k, r.y); add(hb, r.c + '|' + r.b, r.y); }
   IT.cache.clear();
   /* 庫存：型號 → 每個「顏色＋牙徑」一筆 [顏色, 牙徑, 數量, 最後出庫, 進貨日, 區域] */
-  const inv = new Map(); if (IT.data.inv) for (const [b, v] of Object.entries(IT.data.inv.m)){ const k = itBase(b); if (!inv.has(k)) inv.set(k, []); inv.get(k).push(...v); }
+  const inv = new Map(), invM = IV.rows && IV.rows.length ? invFromRows(IV.rows) : (IT.data.inv ? IT.data.inv.m : {});
+  IT.invUpd = IV.rows && IV.rows.length ? IV.updated : (IT.data.inv ? IT.data.inv.updated : '');
+  for (const [b, v] of Object.entries(invM)){ const k = itBase(b); if (!inv.has(k)) inv.set(k, []); inv.get(k).push(...v); }
   return IT.P = {sig, keys, rows, hk, hb, years:IT.data.years, inv};
 }
 /* 兩個年度比較：客戶 → 規格 → 品項，並把業績變化拆成 不再買／新買／同規格數量／同規格單價／費用折讓 */
@@ -1049,7 +1065,7 @@ function vItem(){
         <div class="chips" id="itCtl"></div>
       </div>
       <div class="chips"><input type="search" id="itGq" placeholder="🔍 搜尋品項：型號、品名、顏色或牙徑（例：CTR150 透明、潔淨露、24/410）" value="${esc(IT.gq || '')}" autocomplete="off" style="flex:1;min-width:240px;max-width:640px;font-size:16px;min-height:46px"><span class="note" id="itGn"></span></div>
-      <p class="note" style="margin:0">資料：三家抬頭對帳單明細 ${ys[0]}–${lastY} 年（以訂單月份計算回單），品項金額不含版費、模具費、折讓等費用。「距今」算到 ${lastY} 年 12 月；${lastY + 1} 年明細還沒進來。${IT.data.inv ? `庫存是三家公司合併的數量，取自庫存查詢頁（${new Date(IT.data.inv.updated).toLocaleDateString('zh-TW')} 的資料）。` : ''}${S.rep === '全部' ? '' : `目前看：<b>${esc(S.rep)}</b> 掛名的客戶。`}</p>
+      <p class="note" style="margin:0">資料：三家抬頭對帳單明細 ${ys[0]}–${lastY} 年（以訂單月份計算回單），品項金額不含版費、模具費、折讓等費用。「距今」算到 ${Math.floor(IT.data.mEnd / 12)} 年 ${IT.data.mEnd % 12 + 1} 月。${(() => { const u = IV.rows && IV.rows.length ? IV.updated : (IT.data.inv ? IT.data.inv.updated : ''); return u ? `庫存是三家公司合併的數量，取自庫存檔（${new Date(u).toLocaleString('zh-TW', {hour12:false})} 更新）。` : ''; })()}${S.rep === '全部' ? '' : `目前看：<b>${esc(S.rep)}</b> 掛名的客戶。`}</p>
       ${itAliasPanel()}
       ${itEolPanel()}
     </section>
@@ -1426,7 +1442,7 @@ async function ivLoad(){
       const k = r[1] + '\u0001' + pt + '\u0001' + nk + '\u0001' + r[8]; let g = m.get(k); if (!g){ g = {item:r[1], part:pt, neck:nk, color:r[8], fam:r[9] || r[8], rows:[]}; m.set(k, g); } g.rows.push(r); }
     IV.groups = [...m.values()];
   }catch(e){ IV.err = e.message || '庫存資料無法開啟'; }
-  IV.loading = false; if (S.mod === 'inv') render();
+  IV.loading = false; if (S.mod === 'inv' || (S.tab === 'item' && IT.data)) { IT.P = null; render(); }
 }
 const ivHay = (g, r) => [r[1], g.part, r[11], r[12], r[16], r[17], g.color, g.fam, r[3], r[2], r[0], r[5], r[6]].join(' ').toLowerCase();
 function ivMatch(ks, h){ const po = [], ot = []; for (const k of ks) (/^[a-z]{0,2}\d{6,}$/.test(k) ? po : ot).push(k); return ot.every(k => h.includes(k)) && (!po.length || po.some(k => h.includes(k))); }
