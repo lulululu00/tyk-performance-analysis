@@ -2439,9 +2439,34 @@ if (window.Chart){
   /* 長條上的數字：億顯示到小數第二位；字會依長條寬度自動縮小，太窄（手機）就改成直的，避免擠在一起 */
   const moneyLbl = v => { const a = Math.abs(v); return a >= 1e8 ? (v/1e8).toFixed(2) + '億' : a >= 1e4 ? nf0.format(Math.round(v/1e4)) + '萬' : nf0.format(Math.round(v)) + '元'; };
   const VFMT = {pct:v => pct(v, 0), count:v => nf0.format(v), money:moneyLbl};
+  /* 疊起來的長條：最上面標合計，夠高的色塊裡面標各自金額（截圖給業務看也清楚） */
+  const stackLabels = (ch, fmt, noTotal) => {
+    const vis = ch.data.datasets.map((d, i) => i).filter(i => ch.isDatasetVisible(i)); if (!vis.length) return;
+    const metas = vis.map(i => ch.getDatasetMeta(i)), n = metas[0].data.length; if (!n || n > 24) return;
+    const c = ch.ctx, fam = css('--f-mono'), gap = n > 1 ? Math.abs(metas[0].data[1].x - metas[0].data[0].x) : ch.chartArea.right - ch.chartArea.left;
+    const tot = Array.from({length:n}, (_, j) => vis.reduce((a, i) => a + (+ch.data.datasets[i].data[j] || 0), 0));
+    const tops = Array.from({length:n}, (_, j) => Math.min(...metas.map(m => m.data[j] ? Math.min(m.data[j].y, m.data[j].base) : Infinity)));
+    const T = tot.map(v => !noTotal && Math.abs(v) >= 1 ? fmt(v) : '');
+    let fs = 13; const w = () => { c.font = `700 ${fs}px ${fam}`; return Math.max(0, ...T.map(t => c.measureText(t).width)); };
+    while (w() > gap - 2 && fs > 9) fs--;
+    const vertical = w() > gap - 2;
+    c.save(); c.fillStyle = css('--ink');
+    T.forEach((t, j) => { if (!t || !isFinite(tops[j])) return; const x = metas[0].data[j].x;
+      if (vertical){ c.save(); c.translate(x, Math.max(tops[j] - 4, ch.chartArea.top + c.measureText(t).width)); c.rotate(-Math.PI / 2); c.textAlign = 'left'; c.textBaseline = 'middle'; c.fillText(t, 0, 0); c.restore(); }
+      else { c.textAlign = 'center'; c.textBaseline = 'bottom'; c.fillText(t, x, Math.max(tops[j] - 4, ch.chartArea.top + fs)); } });
+    /* 色塊裡面的金額：色塊夠高、夠寬才標，白字加深色外框 */
+    c.font = `600 11px ${fam}`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineWidth = 3; c.strokeStyle = 'rgba(0,0,0,.55)'; c.fillStyle = '#fff';
+    metas.forEach((m, k) => m.data.forEach((el, j) => {
+      const v = +ch.data.datasets[vis[k]].data[j] || 0; if ((noTotal ? Math.abs(v) < .005 : Math.abs(v) < 1) || vis.length < 2) return;
+      const h = Math.abs(el.base - el.y), t = fmt(v), bw = el.width || gap * .6;
+      if (h < 15 || c.measureText(t).width > bw - 2) return;
+      const y = (el.y + el.base) / 2; c.strokeText(t, el.x, y); c.fillText(t, el.x, y); }));
+    c.restore();
+  };
   Chart.register({id:'vlabels', afterDatasetsDraw(ch){ try{
     if (ch.config.type !== 'bar') return; const o = ch.options.plugins && ch.options.plugins.vlabels; if (!o || o.off) return;
-    const sc = ch.options.scales || {}; if ((sc.x && sc.x.stacked) || (sc.y && sc.y.stacked)) return;
+    const sc = ch.options.scales || {};
+    if ((sc.x && sc.x.stacked) || (sc.y && sc.y.stacked)){ if (ch.options.indexAxis !== 'y') stackLabels(ch, VFMT[o.kind] || moneyLbl, o.kind === 'pct'); return; }
     const ds = ch.data.datasets.filter((d, i) => ch.isDatasetVisible(i)); if (ds.length !== 1) return;
     const meta = ch.getDatasetMeta(ch.data.datasets.indexOf(ds[0])); const n = meta.data.length; if (n > 16) return;
     const c = ch.ctx, hz = ch.options.indexAxis === 'y', fam = css('--f-mono'), fmt = VFMT[o.kind] || moneyLbl;
