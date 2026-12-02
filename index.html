@@ -461,7 +461,7 @@ function analyze(rows){
 </script>
 <script id="app">
 const S = { rows: [], view: [], merge: {}, lost: {}, itLost: {}, itAlias: {}, itEol: {}, itCAlias: {}, itReason: {}, lostSt: '全部', custSt: '全部', updated: '', source: 'none', baseUpdated: '', A: null, tab: 'overview', year: null, rep: '全部', q: '', abcTier: 'A', lostTier: '全部', lostQ: '', pending: null, delYear: null };
-const TABS = [['overview','總覽'],['rep','業務分析'],['custgrp','客戶'],['item','品項分析'],['data','資料管理']];
+const TABS = [['overview','總覽'],['rep','業務分析'],['perf','週月業績'],['custgrp','客戶'],['item','品項分析'],['data','資料管理']];
 const CUST_SUB = [['cust','客戶查詢'],['abc','ABC 客戶'],['lost','疑似跑單'],['new','新客人']];
 const topOf = t => CUST_SUB.some(x => x[0] === t) ? 'custgrp' : t;
 let charts = [];
@@ -1664,7 +1664,7 @@ function render(){
   if (!S.A && S.tab !== 'data'){ S.tab = 'data'; }
   if (S.custPage && S.A && S.A.cust.has(S.custPage)){ document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === 'custgrp')); $('#main').dataset.tab = 'cust'; vCustPage(S.custPage); postRender(); return; }
   S.custPage = null;
-  ({overview:vOverview, rep:vRep, abc:vAbc, lost:vLost, new:vNew, cust:vCust, item:vItem, data:vData})[S.tab]();
+  ({overview:vOverview, rep:vRep, perf:vPerf, abc:vAbc, lost:vLost, new:vNew, cust:vCust, item:vItem, data:vData})[S.tab]();
   if (topOf(S.tab) === 'custgrp'){
     const nav = document.createElement('div'); nav.className = 'subnav'; nav.innerHTML = CUST_SUB.map(([k, t]) => `<button type="button" data-sub="${k}" aria-pressed="${k === S.tab}">${t}</button>`).join('');
     nav.onclick = e => { const b = e.target.closest('[data-sub]'); if (b){ S.custPage = null; S.tab = b.dataset.sub; store('tab', S.tab); store('custSub', S.tab); render(); window.scrollTo({top:0}); } };
@@ -1854,6 +1854,44 @@ function vRep(){
   fcDraw();
   mk('cRepLine', 'line', {labels:years, datasets:series.map(s => ({label:s.g, data:s.data, borderColor:repColor(s.g, major), backgroundColor:repColor(s.g, major), borderWidth:2, pointRadius:3, pointHoverRadius:5, tension:.25}))}, baseOpts({line:true}));
   mk('cRepTier', 'bar', {labels:trs.map(x => x.rep), datasets:['A', 'B', 'C'].map(t => barDs(t + ' 級', trs.map(x => x.t[t]), css('--t' + t), {borderWidth:{top:0,bottom:0,left:0,right:2}, borderSkipped:false}))}, baseOpts({horizontal:true, stacked:true, count:true, unit:' 位'}));
+}
+
+/* ---------- 週月業績（perf.enc.json：每週不扣 3%、每月扣 3%） ---------- */
+const PF = {data:null, loading:false, err:''};
+async function pfLoad(){
+  if (PF.loading || PF.data) return; PF.loading = true; PF.err = '';
+  try{
+    let r = await fetch('perf.enc.json', {cache:'no-store'}).catch(() => null), d = null;
+    if (r && r.ok) d = await decryptObj(await r.json(), S.pass);
+    else { r = await fetch('perf.json', {cache:'no-store'}).catch(() => null); if (r && r.ok) d = await r.json(); }
+    if (!d) throw new Error('找不到週月業績資料檔（perf.enc.json）。');
+    PF.data = d;
+  }catch(e){ PF.err = e.message || '資料打不開'; }
+  PF.loading = false; if (S.tab === 'perf') render();
+}
+function vPerf(){
+  const M = $('#main');
+  if (!PF.data){ if (!PF.loading && !PF.err) setTimeout(pfLoad, 0); M.innerHTML = card('週月業績', `<div class="empty">${esc(PF.err || '載入中…')}</div>`); return; }
+  const D = PF.data, C = D.cfg, reps = C.reps, keys = [...reps.map(r => r.key), 'company'];
+  const nm = k => k === 'company' ? '公司合計' : (reps.find(r => r.key === k) || {}).name || k;
+  const mT = (k, m) => k === 'company' ? (m === 12 ? C.company_year : C.company_month * m) : (() => { const r = reps.find(x => x.key === k); return m === 12 ? r.year : r.month * m; })();
+  const mon = D.months.filter(e => e.src && e.done), cur = D.weeks.filter(w => w.m === Math.min(...D.weeks.map(x => x.m)));
+  const curM = cur.length ? cur[0].m : null, lastM = mon.length ? mon[mon.length - 1].m : 0;
+  const cum = (kind, k, upto) => D.months.filter(e => e.src && e.done && e.m <= upto).reduce((a, e) => a + (e[kind][k] || 0), 0);
+  const wsum = (kind, k) => cur.filter(w => w.has).reduce((a, w) => a + (w[kind][k] || 0), 0);
+  const pctCls = v => v >= 1 ? 'up' : v < .8 ? 'down' : '';
+  const kp = keys.map(k => { const c = cum('sales', k, lastM), t = mT(k, lastM); return kpiTile(`${nm(k)}　銷貨累計`, `${inum(c)} 萬`, `目標 ${inum(t)} 萬・達成 <b class="${pctCls(c / t)}">${pct(c / t, 0)}</b>`); }).join('');
+  const wkTbl = kind => `<div class="tw"><table><thead><tr><th class="l">${kind === 'order' ? '訂單' : '銷貨'}（萬）</th>${cur.map(w => `<th>${esc(w.label)}</th>`).join('')}<th>本月到目前</th><th>月目標</th><th>達成</th></tr></thead><tbody>${keys.map(k => {
+      const t = k === 'company' ? C.company_month : reps.find(r => r.key === k).month, s = wsum(kind, k);
+      return `<tr${k === 'company' ? ' style="font-weight:700;background:var(--panel-2)"' : ''}><td class="l">${esc(nm(k))}</td>${cur.map(w => `<td>${w.has ? inum(w[kind][k] || 0) : '<span class="mut">—</span>'}</td>`).join('')}<td><b>${inum(s)}</b></td><td>${inum(t)}</td><td class="${pctCls(s / t)}">${pct(s / t, 0)}</td></tr>`; }).join('')}</tbody></table></div>`;
+  const mTbl = kind => `<div class="tw"><table><thead><tr><th class="l">${kind === 'order' ? '訂單' : '銷貨'}（萬，已扣 3%）</th>${D.months.map(e => `<th>${e.m} 月</th>`).join('')}<th>累計</th><th>累計目標</th><th>達成</th></tr></thead><tbody>${keys.map(k => {
+      const c = cum(kind, k, lastM), t = mT(k, lastM);
+      return `<tr${k === 'company' ? ' style="font-weight:700;background:var(--panel-2)"' : ''}><td class="l">${esc(nm(k))}</td>${D.months.map(e => `<td>${e.src && e.done ? inum(e[kind][k] || 0) : '<span class="mut">—</span>'}</td>`).join('')}<td><b>${inum(c)}</b></td><td>${inum(t)}</td><td class="${pctCls(c / t)}">${pct(c / t, 0)}</td></tr>`; }).join('')}</tbody></table></div>`;
+  const ex = Object.entries(C.exclude_codes).map(([c, n]) => `${n}（${c}）`).join('、');
+  M.innerHTML = `<div class="kpis">${kp}</div>
+    ${curM ? card(`${curM} 月每週業績（不扣 3%）`, wkTbl('order') + '<div style="height:14px"></div>' + wkTbl('sales'), `資料到 ${D.asof.replace(/-/g, '/')}`) : ''}
+    ${card(`${D.year} 年每月業績（已扣 3%）`, mTbl('order') + '<div style="height:14px"></div>' + mTbl('sales'), `算到 ${lastM} 月；達成率是累計業績 ÷ 累計目標`)}
+    <p class="note">業績已扣除${esc(ex)}；每週不扣 3%，月份結算後扣 3%。業務依單據備註最前面的名字判斷；其他業務只算進公司合計。三家公司（東亞口、東亞和、三可）合併計算。</p>`;
 }
 
 /* ---------- 新年度業績預估（每月明細 mon.enc.json） ---------- */
