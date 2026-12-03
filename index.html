@@ -397,7 +397,7 @@ details.rulebox .rule{border:0;padding:8px 0 0;background:none;margin:0}
         <input type="file" id="fileIn" accept=".xlsx,.xls,.csv" hidden>
       </div>
     </div>
-    <div class="mods" id="mods" aria-label="報表"><button class="mod" type="button" data-mod="sales" aria-current="true">業績分析</button><button class="mod" type="button" data-mod="inv" aria-current="false">庫存</button><button class="mod" type="button" disabled title="準備中">訂單<small>準備中</small></button><button class="mod" type="button" disabled title="準備中">採購<small>準備中</small></button></div>
+    <div class="mods" id="mods" aria-label="報表"><button class="mod" type="button" data-mod="sales" aria-current="true">業績分析</button><button class="mod" type="button" data-mod="inv" aria-current="false">庫存</button><button class="mod" type="button" data-mod="ord" aria-current="false">訂單</button><button class="mod" type="button" disabled title="準備中">採購<small>準備中</small></button></div>
     <nav class="tabs" role="tablist" id="tabs"></nav>
   </div>
 </header>
@@ -1692,8 +1692,9 @@ function render(){
   killCharts();
   S.mod = S.mod || recall('mod') || 'sales';
   document.querySelectorAll('#mods [data-mod]').forEach(b => b.setAttribute('aria-current', b.dataset.mod === S.mod));
-  const inv = S.mod === 'inv';
+  const inv = S.mod === 'inv' || S.mod === 'ord';
   $('#tabs').hidden = inv || !S.A; ['label[for=selYear]', 'label[for=selRep]', '#btnUpload'].forEach(q => { const el = document.querySelector(q); if (el) el.hidden = inv; });
+  if (S.mod === 'ord'){ $('#main').onclick = null; $('#main').dataset.tab = 'ord'; vOrd(); postRender(); return; }
   if (inv){ $('#main').onclick = null; $('#main').dataset.tab = 'inv'; vInv(); return; }
   $('#main').onclick = null;
   document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === topOf(S.tab)));
@@ -1893,6 +1894,71 @@ function vRep(){
   fcDraw();
   mk('cRepLine', 'line', {labels:years, datasets:series.map(s => ({label:s.g, data:s.data, borderColor:repColor(s.g, major), backgroundColor:repColor(s.g, major), borderWidth:2, pointRadius:3, pointHoverRadius:5, tension:.25}))}, baseOpts({line:true}));
   mk('cRepTier', 'bar', {labels:trs.map(x => x.rep), datasets:['A', 'B', 'C'].map(t => barDs(t + ' 級', trs.map(x => x.t[t]), css('--t' + t), {borderWidth:{top:0,bottom:0,left:0,right:2}, borderSkipped:false}))}, baseOpts({horizontal:true, stacked:true, count:true, unit:' 位'}));
+}
+
+/* ---------- 訂單（orders.enc.json：三家公司訂單明細，外幣已換台幣） ---------- */
+const OD = {data:null, loading:false, err:'', rep:'', q:'', openOnly:true, more:30};
+async function odLoad(){
+  if (OD.loading || OD.data) return; OD.loading = true; OD.err = '';
+  try{
+    let r = await fetch('orders.enc.json', {cache:'no-store'}).catch(() => null), d = null;
+    if (r && r.ok) d = await decryptObj(await r.json(), S.pass);
+    else { r = await fetch('orders.json', {cache:'no-store'}).catch(() => null); if (r && r.ok) d = await r.json(); }
+    if (!d) throw new Error('找不到訂單資料檔（orders.enc.json）。');
+    OD.data = d;
+  }catch(e){ OD.err = e.message || '資料打不開'; }
+  OD.loading = false; if (S.mod === 'ord') render();
+}
+function vOrd(){
+  const M = $('#main');
+  if (!OD.data){ if (!OD.loading && !OD.err) setTimeout(odLoad, 0); M.innerHTML = card('訂單', `<div class="empty">${esc(OD.err || '訂單資料載入中…')}</div>`); return; }
+  const D = OD.data, all = D.rows.map(r => ({d:r[0], comp:r[1], doc:r[2], cust:r[3], cid:r[4], rep:r[5] || '（未填）', code:r[6], name:r[7], qty:r[8], a:r[9], st:r[10], open:r[11], fee:r[12]}));
+  const reps = [...new Set(all.map(x => x.rep))].sort((a, b) => a.localeCompare(b, 'zh-TW'));
+  const L = all.filter(x => !OD.rep || x.rep === OD.rep), A = L.filter(x => !x.fee);   // 打樣費不算接單
+  const yr = D.to ? +D.to.slice(0, 4) : new Date().getFullYear(), lastM = D.to ? +D.to.slice(5, 7) : 12, today = new Date(D.asof || D.to);
+  const mon = x => +x.d.slice(5, 7), w = v => bigS(v);
+  const tot = isum(A, x => x.a), curM = isum(A.filter(x => mon(x) === lastM), x => x.a), prevM = isum(A.filter(x => mon(x) === lastM - 1), x => x.a);
+  // 單據層級
+  const docs = new Map(); for (const x of L){ let o = docs.get(x.doc); if (!o){ o = {doc:x.doc, d:x.d, comp:x.comp, cust:x.cust, cid:x.cid, rep:x.rep, a:0, open:0, its:[]}; docs.set(x.doc, o); } o.a += x.fee ? 0 : x.a; o.open += x.open || 0; o.its.push(x); }
+  const openDocs = [...docs.values()].filter(o => o.open > 0.5).sort((a, b) => a.d.localeCompare(b.d));
+  const openAmt = isum(openDocs, o => o.open);
+  const age = o => Math.round((today - new Date(o.d)) / 864e5);
+  const kp = [
+    kpiTile(`${yr} 年接單（1–${lastM} 月）`, w(tot), `平均每月 ${w(tot / lastM)}`),
+    kpiTile(`${lastM} 月接單`, w(curM), prevM ? `${lastM - 1} 月 ${w(prevM)}，<span class="${curM >= prevM ? 'up' : 'down'}">${sgn(curM - prevM)}</span>` : ''),
+    kpiTile('還沒交完的訂單', w(openAmt), `${openDocs.length} 張單；最久一張已 ${openDocs.length ? age(openDocs[0]) : 0} 天`),
+    kpiTile('接單張數', `${nf0.format(new Set(A.map(x => x.doc)).size)} 張`, `${new Set(A.map(x => x.cust)).size} 位客戶下單`)].join('');
+  // 每月接單（依公司疊起來）
+  const comps = ['東亞口', '東亞和', '三可'], ms = Array.from({length:lastM}, (_, i) => i + 1);
+  // 業務 × 月
+  const repT = reps.filter(r => !OD.rep || r === OD.rep).map(r => ({r, m:ms.map(m => isum(A.filter(x => x.rep === r && mon(x) === m), x => x.a))})).map(o => ({...o, t:isum(o.m, v => v)})).sort((a, b) => b.t - a.t);
+  const repTbl = `<div class="tw"><table><thead><tr><th class="l">業務</th>${ms.map(m => `<th>${m} 月</th>`).join('')}<th>合計</th></tr></thead><tbody>${repT.map(o => `<tr><td class="l">${esc(o.r)}</td>${o.m.map(v => `<td>${v ? wan(v) : '<span class="mut">—</span>'}</td>`).join('')}<td><b>${wan(o.t)}</b></td></tr>`).join('')}${repT.length > 1 ? `<tr style="font-weight:700;background:var(--panel-2)"><td class="l">合計</td>${ms.map(m => `<td>${wan(isum(repT, o => o.m[m - 1]))}</td>`).join('')}<td>${wan(tot)}</td></tr>` : ''}</tbody></table></div>`;
+  // 未交訂單
+  const q = OD.q.trim().toLowerCase(), hit = o => !q || [o.doc, o.cust, ...o.its.map(x => x.code + ' ' + x.name)].join(' ').toLowerCase().includes(q);
+  const ol = openDocs.filter(hit);
+  const itemsTxt = o => { const op = o.its.filter(x => (x.open || 0) > 0.5); const t = (op.length ? op : o.its).slice(0, 2).map(x => x.name || x.code); return esc(t.join('、')) + (o.its.length > 2 ? ` 等 ${o.its.length} 項` : ''); };
+  const custCell = o => o.cid ? `<a href="#" data-cid="${esc(o.cid)}" class="clink">${esc(o.cust)}</a>` : esc(o.cust);
+  const openTbl = `<div class="ivbar" style="margin-bottom:10px"><input type="search" id="odQ" placeholder="搜尋單號、客戶、品名" value="${esc(OD.q)}" autocomplete="off"></div>
+    <div class="tw"><table><thead><tr><th class="l">接單日</th><th>已過</th><th class="l">單號</th><th class="l">客戶</th><th class="l">業務</th><th>訂單金額</th><th>還沒交</th><th class="l">品項</th></tr></thead><tbody>${ol.slice(0, OD.more).map(o => { const g = age(o);
+      return `<tr><td class="l">${o.d.replace(/-/g, '/')}</td><td class="${g > 90 ? 'down' : ''}">${g} 天</td><td class="l">${esc(o.doc)}<div class="mut" style="font-size:13px">${esc(o.comp)}</div></td><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${nf0.format(Math.round(o.a))}</td><td><b>${nf0.format(Math.round(o.open))}</b></td><td class="l" style="white-space:normal;min-width:220px">${itemsTxt(o)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">沒有符合的未交訂單</td></tr>'}</tbody></table></div>
+    ${ol.length > OD.more ? `<div style="display:flex;justify-content:center;margin-top:10px"><button type="button" id="odMore">再顯示 30 張（還有 ${ol.length - OD.more} 張）</button></div>` : ''}`;
+  // 客戶排行
+  const cm = new Map(); for (const x of A){ let o = cm.get(x.cust); if (!o){ o = {cust:x.cust, cid:x.cid, rep:x.rep, a:0, n:new Set(), open:0, last:''}; cm.set(x.cust, o); } o.a += x.a; o.n.add(x.doc); o.open += x.open || 0; if (x.d > o.last) o.last = x.d; }
+  const top = [...cm.values()].sort((a, b) => b.a - a.a).slice(0, 20);
+  const topTbl = `<div class="tw"><table><thead><tr><th class="l">客戶</th><th class="l">業務</th><th>接單張數</th><th>接單金額</th><th>還沒交</th><th class="l">最近下單</th></tr></thead><tbody>${top.map(o => `<tr><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${o.n.size}</td><td><b>${wan(o.a)}</b></td><td>${o.open > 0.5 ? wan(o.open) : '<span class="mut">—</span>'}</td><td class="l">${o.last.replace(/-/g, '/')}</td></tr>`).join('')}</tbody></table></div>`;
+  M.innerHTML = `<section class="card" style="gap:10px"><div class="flex"><h2>訂單</h2><span class="note">三家公司合併・資料到 ${esc((D.to || '').replace(/-/g, '/'))}</span></div>
+      <div class="ivbar"><select id="odRep" aria-label="業務"><option value="">全部業務</option>${reps.map(r => `<option ${r === OD.rep ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></div></section>
+    <div class="kpis">${kp}</div>
+    ${card(`${yr} 年每月接單`, legendHtml(comps.map((c, i) => [c, css(['--s1', '--s2', '--s3'][i])])) + canvas('cOrdM'), '依接單日期；不含打樣費、未扣 3%')}
+    ${card('各業務每月接單（萬）', repTbl)}
+    ${card(`還沒交完的訂單（${ol.length} 張）`, openTbl, '最久的排前面；超過 90 天標紅色，可以優先追進度')}
+    ${card(`${yr} 年接單前 20 名客戶`, topTbl)}
+    <p class="note">金額未稅；人民幣訂單用同客戶銷貨的匯率換成台幣。業務依訂單上的業務員／單據備註。</p>`;
+  mk('cOrdM', 'bar', {labels:ms.map(m => m + ' 月'), datasets:comps.map((c, i) => barDs(c, ms.map(m => isum(A.filter(x => x.comp === c && mon(x) === m), x => x.a)), css(['--s1', '--s2', '--s3'][i]), {stack:'s'}))}, baseOpts({stacked:true}));
+  $('#odRep').onchange = e => { OD.rep = e.target.value; OD.more = 30; render(); };
+  const qi = $('#odQ'); if (qi) qi.oninput = () => { OD.q = qi.value; clearTimeout(OD.t); OD.t = setTimeout(() => { const p = qi.selectionStart; render(); const n = $('#odQ'); if (n){ n.focus(); n.setSelectionRange(p, p); } }, 250); };
+  const mb = $('#odMore'); if (mb) mb.onclick = () => { OD.more += 30; render(); };
+  M.onclick = e => { const a = e.target.closest('[data-cid]'); if (a){ e.preventDefault(); S.mod = 'sales'; store('mod', 'sales'); openCust(a.dataset.cid); } };
 }
 
 /* ---------- 週月業績（perf.enc.json：每週不扣 3%、每月扣 3%） ---------- */
