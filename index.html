@@ -397,7 +397,7 @@ details.rulebox .rule{border:0;padding:8px 0 0;background:none;margin:0}
         <input type="file" id="fileIn" accept=".xlsx,.xls,.csv" hidden>
       </div>
     </div>
-    <div class="mods" id="mods" aria-label="報表"><button class="mod" type="button" data-mod="sales" aria-current="true">業績分析</button><button class="mod" type="button" data-mod="inv" aria-current="false">庫存</button><button class="mod" type="button" data-mod="ord" aria-current="false">訂單</button><button class="mod" type="button" disabled title="準備中">採購<small>準備中</small></button></div>
+    <div class="mods" id="mods" aria-label="報表"><button class="mod" type="button" data-mod="sales" aria-current="true">業績分析</button><button class="mod" type="button" data-mod="inv" aria-current="false">庫存</button><button class="mod" type="button" data-mod="ord" aria-current="false">訂單</button><button class="mod" type="button" data-mod="pur" aria-current="false">採購</button></div>
     <nav class="tabs" role="tablist" id="tabs"></nav>
   </div>
 </header>
@@ -502,6 +502,8 @@ function toast(msg, ms=4200){ const t = $('#toast'); t.textContent = msg; t.hidd
 
 /* ---------- 資料載入 ---------- */
 const IN_CLAUDE = !!(window.claude && window.claude.use);
+/* 內網版：一樣加密、要密碼（http 用純 JavaScript 解密），庫存直接讀內網庫存系統 */
+const LAN_MODE = false, LAN_INV = '/data.json';
 function parsePayload(j){
   return {rows:(j.rows || []).map(a => ({y:+a[0], id:String(a[1]), n:String(a[2]), d:+a[3], h:+a[4], r:String(a[5] || '')})), merge:j.merge || {}, lost:j.lost || {}, itLost:j.itLost || {}, itAlias:j.itAlias || {}, itEol:j.itEol || {}, itCAlias:j.itCAlias || {}, itReason:j.itReason || {}, updated:j.updated || ''};
 }
@@ -512,19 +514,138 @@ function payload(){
 const ENC_ITER = 600000;
 const b64e = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
 const b64d = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+/* 純 JavaScript 的 PBKDF2-SHA256 與 AES-256-GCM（內網 http 沒有 WebCrypto 時使用；格式與 WebCrypto 相同） */
+const JC = (() => {
+  const K = new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+  const IV0 = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const W = new Uint32Array(64);
+  function comp(st, w16){ // st: Uint32Array(8)，w16: 16 個字
+    for (let i = 0; i < 16; i++) W[i] = w16[i];
+    for (let i = 16; i < 64; i++){ const a = W[i-15], b = W[i-2];
+      W[i] = (((a>>>7|a<<25)^(a>>>18|a<<14)^(a>>>3)) + W[i-7] + ((b>>>17|b<<15)^(b>>>19|b<<13)^(b>>>10)) + W[i-16]) | 0; }
+    let a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
+    for (let i = 0; i < 64; i++){
+      const t1 = (h + ((e>>>6|e<<26)^(e>>>11|e<<21)^(e>>>25|e<<7)) + ((e&f)^(~e&g)) + K[i] + W[i]) | 0;
+      const t2 = (((a>>>2|a<<30)^(a>>>13|a<<19)^(a>>>22|a<<10)) + ((a&b)^(a&c)^(b&c))) | 0;
+      h=g; g=f; f=e; e=(d+t1)|0; d=c; c=b; b=a; a=(t1+t2)|0; }
+    st[0]=(st[0]+a)|0; st[1]=(st[1]+b)|0; st[2]=(st[2]+c)|0; st[3]=(st[3]+d)|0; st[4]=(st[4]+e)|0; st[5]=(st[5]+f)|0; st[6]=(st[6]+g)|0; st[7]=(st[7]+h)|0;
+  }
+  function sha256(bytes, init, prelen){ // 一般 SHA-256；init/prelen 給 HMAC 用（已處理 64 bytes）
+    const st = new Uint32Array(init || IV0), n = bytes.length, total = n + (prelen || 0);
+    const pad = new Uint8Array(((n + 9 + 63) >> 6) << 6); pad.set(bytes); pad[n] = 0x80;
+    const bits = total * 8; const dv = new DataView(pad.buffer); dv.setUint32(pad.length - 4, bits >>> 0); dv.setUint32(pad.length - 8, Math.floor(bits / 4294967296));
+    const w = new Uint32Array(16);
+    for (let o = 0; o < pad.length; o += 64){ for (let i = 0; i < 16; i++) w[i] = dv.getUint32(o + i * 4); comp(st, w); }
+    const out = new Uint8Array(32), od = new DataView(out.buffer); for (let i = 0; i < 8; i++) od.setUint32(i * 4, st[i]); return out;
+  }
+  function pbkdf2(pass, salt, iter, len){
+    let key = typeof pass === 'string' ? new TextEncoder().encode(pass) : pass;
+    if (key.length > 64) key = sha256(key);
+    const k = new Uint8Array(64); k.set(key);
+    const ipad = k.map(x => x ^ 0x36), opad = k.map(x => x ^ 0x5c), w = new Uint32Array(16);
+    const pre = p => { const st = new Uint32Array(IV0), dv = new DataView(p.buffer); for (let i = 0; i < 16; i++) w[i] = dv.getUint32(i * 4); comp(st, w); return st; };
+    const IS = pre(ipad), OS = pre(opad);
+    const hmac = m => sha256(sha256(m, IS, 64), OS, 64);
+    const out = new Uint8Array(len); let pos = 0;
+    // 快速路徑：32 bytes 訊息的 HMAC 直接用固定 padding 的 16 字區塊
+    const blk = new Uint32Array(16); blk[8] = 0x80000000; blk[15] = (64 + 32) * 8;
+    const st = new Uint32Array(8), U = new Uint32Array(8), T = new Uint32Array(8);
+    for (let bi = 1; pos < len; bi++){
+      const s1 = new Uint8Array(salt.length + 4); s1.set(salt); new DataView(s1.buffer).setUint32(salt.length, bi);
+      const u1 = hmac(s1), dv = new DataView(u1.buffer);
+      for (let i = 0; i < 8; i++){ U[i] = dv.getUint32(i * 4); T[i] = U[i]; }
+      for (let r = 1; r < iter; r++){
+        for (let i = 0; i < 8; i++) blk[i] = U[i]; st.set(IS); comp(st, blk);
+        for (let i = 0; i < 8; i++) blk[i] = st[i]; st.set(OS); comp(st, blk);
+        for (let i = 0; i < 8; i++){ U[i] = st[i]; T[i] ^= st[i]; }
+      }
+      const tb = new Uint8Array(32), td = new DataView(tb.buffer); for (let i = 0; i < 8; i++) td.setUint32(i * 4, T[i]);
+      out.set(tb.subarray(0, Math.min(32, len - pos)), pos); pos += 32;
+    }
+    return out;
+  }
+  // ---- AES-256 加密區塊 ----
+  const SB = new Uint8Array(256), T0 = new Uint32Array(256), T1 = new Uint32Array(256), T2 = new Uint32Array(256), T3 = new Uint32Array(256);
+  (() => { let p = 1, q = 1; const xt = x => ((x << 1) ^ (x & 0x80 ? 0x1b : 0)) & 0xff;
+    do { p = p ^ xt(p); q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xff; if (q & 0x80) q ^= 0x09;
+      const x = q ^ (q << 1 | q >> 7) & 0xff ^ (q << 2 | q >> 6) & 0xff ^ (q << 3 | q >> 5) & 0xff ^ (q << 4 | q >> 4) & 0xff; SB[p] = (x ^ 0x63) & 0xff; } while (p !== 1);
+    SB[0] = 0x63;
+    for (let i = 0; i < 256; i++){ const s = SB[i], s2 = xt(s), s3 = s2 ^ s; const v = (s2 << 24 | s << 16 | s << 8 | s3) >>> 0;
+      T0[i] = v; T1[i] = (v >>> 8 | v << 24) >>> 0; T2[i] = (v >>> 16 | v << 16) >>> 0; T3[i] = (v >>> 24 | v << 8) >>> 0; } })();
+  function expand(key){ // 256-bit
+    const nk = 8, rk = new Uint32Array(60), dv = new DataView(key.buffer, key.byteOffset);
+    for (let i = 0; i < nk; i++) rk[i] = dv.getUint32(i * 4);
+    let rc = 1;
+    for (let i = nk; i < 60; i++){ let t = rk[i - 1];
+      if (i % nk === 0){ t = (SB[t >>> 16 & 255] << 24 | SB[t >>> 8 & 255] << 16 | SB[t & 255] << 8 | SB[t >>> 24]) ^ (rc << 24); rc = (rc << 1) ^ (rc & 0x80 ? 0x11b : 0); }
+      else if (i % nk === 4) t = SB[t >>> 24] << 24 | SB[t >>> 16 & 255] << 16 | SB[t >>> 8 & 255] << 8 | SB[t & 255];
+      rk[i] = (rk[i - nk] ^ t) >>> 0; }
+    return rk;
+  }
+  function encBlock(rk, a, b, c, d, out){
+    a ^= rk[0]; b ^= rk[1]; c ^= rk[2]; d ^= rk[3]; let k = 4;
+    for (let r = 1; r < 14; r++){
+      const a2 = T0[a >>> 24] ^ T1[b >>> 16 & 255] ^ T2[c >>> 8 & 255] ^ T3[d & 255] ^ rk[k++];
+      const b2 = T0[b >>> 24] ^ T1[c >>> 16 & 255] ^ T2[d >>> 8 & 255] ^ T3[a & 255] ^ rk[k++];
+      const c2 = T0[c >>> 24] ^ T1[d >>> 16 & 255] ^ T2[a >>> 8 & 255] ^ T3[b & 255] ^ rk[k++];
+      const d2 = T0[d >>> 24] ^ T1[a >>> 16 & 255] ^ T2[b >>> 8 & 255] ^ T3[c & 255] ^ rk[k++];
+      a = a2; b = b2; c = c2; d = d2; }
+    out[0] = (SB[a >>> 24] << 24 | SB[b >>> 16 & 255] << 16 | SB[c >>> 8 & 255] << 8 | SB[d & 255]) ^ rk[k];
+    out[1] = (SB[b >>> 24] << 24 | SB[c >>> 16 & 255] << 16 | SB[d >>> 8 & 255] << 8 | SB[a & 255]) ^ rk[k + 1];
+    out[2] = (SB[c >>> 24] << 24 | SB[d >>> 16 & 255] << 16 | SB[a >>> 8 & 255] << 8 | SB[b & 255]) ^ rk[k + 2];
+    out[3] = (SB[d >>> 24] << 24 | SB[a >>> 16 & 255] << 16 | SB[b >>> 8 & 255] << 8 | SB[c & 255]) ^ rk[k + 3];
+    for (let i = 0; i < 4; i++) out[i] >>>= 0;
+  }
+  // ---- GHASH（GF(2^128)） ----
+  function gmul(x, h){ // x,h: [4] uint32 big-endian；回傳 x*h
+    let z0 = 0, z1 = 0, z2 = 0, z3 = 0, v0 = h[0], v1 = h[1], v2 = h[2], v3 = h[3];
+    for (let i = 0; i < 128; i++){
+      if ((x[i >>> 5] >>> (31 - (i & 31))) & 1){ z0 ^= v0; z1 ^= v1; z2 ^= v2; z3 ^= v3; }
+      const lsb = v3 & 1; v3 = (v3 >>> 1) | (v2 << 31); v2 = (v2 >>> 1) | (v1 << 31); v1 = (v1 >>> 1) | (v0 << 31); v0 = v0 >>> 1; if (lsb) v0 ^= 0xe1000000;
+    }
+    return [z0 >>> 0, z1 >>> 0, z2 >>> 0, z3 >>> 0];
+  }
+  function gcm(key, iv, data, enc){ // iv 12 bytes；enc: data=明文 → 密文+tag；dec: data=密文+tag → 明文（驗證）
+    const rk = expand(key), H = [0, 0, 0, 0]; encBlock(rk, 0, 0, 0, 0, H);
+    const ivd = new DataView(iv.buffer, iv.byteOffset, 12), J = [ivd.getUint32(0), ivd.getUint32(4), ivd.getUint32(8), 1];
+    const ct = enc ? null : data.subarray(0, data.length - 16), tagIn = enc ? null : data.subarray(data.length - 16);
+    const src = enc ? data : ct, n = src.length, out = new Uint8Array(n), ks = [0, 0, 0, 0];
+    let y = [0, 0, 0, 0];
+    const ghashBlock = (bytes, o) => { const b = new Uint8Array(16); b.set(bytes.subarray(o, Math.min(o + 16, bytes.length))); const d = new DataView(b.buffer);
+      y = gmul([y[0] ^ d.getUint32(0), y[1] ^ d.getUint32(4), y[2] ^ d.getUint32(8), y[3] ^ d.getUint32(12)].map(v => v >>> 0), H); };
+    let ctr = 2;
+    for (let o = 0; o < n; o += 16){
+      encBlock(rk, J[0], J[1], J[2], ctr++ >>> 0, ks);
+      const kb = new Uint8Array(16), kd = new DataView(kb.buffer); for (let i = 0; i < 4; i++) kd.setUint32(i * 4, ks[i]);
+      const m = Math.min(16, n - o); for (let i = 0; i < m; i++) out[o + i] = src[o + i] ^ kb[i];
+    }
+    const C = enc ? out : ct;
+    for (let o = 0; o < C.length; o += 16) ghashBlock(C, o);
+    const lenb = new Uint8Array(16), ld = new DataView(lenb.buffer); const bits = C.length * 8; ld.setUint32(8, Math.floor(bits / 4294967296)); ld.setUint32(12, bits >>> 0); ghashBlock(lenb, 0);
+    const e0 = [0, 0, 0, 0]; encBlock(rk, J[0], J[1], J[2], 1, e0);
+    const tag = new Uint8Array(16), td = new DataView(tag.buffer); for (let i = 0; i < 4; i++) td.setUint32(i * 4, (y[i] ^ e0[i]) >>> 0);
+    if (enc){ const r = new Uint8Array(n + 16); r.set(out); r.set(tag, n); return r; }
+    let diff = 0; for (let i = 0; i < 16; i++) diff |= tag[i] ^ tagIn[i]; if (diff) throw new Error('驗證失敗');
+    return out;
+  }
+  return {pbkdf2, sha256, gcmEncrypt:(k, iv, pt) => gcm(k, iv, pt, true), gcmDecrypt:(k, iv, c) => gcm(k, iv, c, false)};
+})();
+
+const HAS_SUBTLE = !!(window.crypto && crypto.subtle);
 async function deriveKey(pass, salt, iter){
+  if (!HAS_SUBTLE) return {raw:JC.pbkdf2(pass, salt, iter, 32)};   // 內網 http：改用純 JavaScript
   const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:iter, hash:'SHA-256'}, base, {name:'AES-GCM', length:256}, false, ['encrypt', 'decrypt']);
 }
 async function encryptObj(obj, pass){
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(pass, salt, ENC_ITER);
-  const ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, new TextEncoder().encode(JSON.stringify(obj))));
+  const key = await deriveKey(pass, salt, ENC_ITER), pt = new TextEncoder().encode(JSON.stringify(obj));
+  const ct = key.raw ? JC.gcmEncrypt(key.raw, iv, pt) : new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, pt));
   return {v:1, enc:'AES-256-GCM', kdf:'PBKDF2-SHA256', iter:ENC_ITER, updated:obj.updated || '', salt:b64e(salt), iv:b64e(iv), ct:b64e(ct)};
 }
 async function decryptObj(e, pass){
   const key = await deriveKey(pass, b64d(e.salt), e.iter);
-  const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv:b64d(e.iv)}, key, b64d(e.ct));
+  const pt = key.raw ? JC.gcmDecrypt(key.raw, b64d(e.iv), b64d(e.ct)) : await crypto.subtle.decrypt({name:'AES-GCM', iv:b64d(e.iv)}, key, b64d(e.ct));
   return JSON.parse(new TextDecoder().decode(pt));
 }
 const newer = (a, b) => (a && a.updated || '') > (b && b.updated || '');
@@ -555,7 +676,6 @@ function showLock(err){
   const pw = $('#pw'); pw.focus();
   $('#lockForm').onsubmit = async e => {
     e.preventDefault();
-    if (!window.crypto || !crypto.subtle){ showLock('這個網址是 http 開頭，瀏覽器不允許在這裡解密。請改用 https 網址開啟，或請管理者改放不需要密碼的內網版。'); return; }
     $('#pwBtn').disabled = true; $('#pwMsg').textContent = '解鎖中…';
     const {encBase, encLocal} = S.lockInfo;
     const useLocal = encLocal && (!encBase || newer(encLocal, encBase));
@@ -1470,9 +1590,10 @@ function ivTurn(rows){ let last = '', inD = '', s12 = 0;
 async function ivLoad(){
   if (IV.loading) return; IV.loading = true; IV.err = '';
   try{
-    let d = null, r = await fetch('inv.enc.json', {cache:'no-store'}).catch(() => null);
-    if (r && r.ok) d = await decryptObj(await r.json(), S.pass);
-    else { r = await fetch('inv.json', {cache:'no-store'}).catch(() => null); if (r && r.ok) d = await r.json(); }
+    let d = null, r = LAN_MODE ? await fetch(LAN_INV, {cache:'no-store'}).catch(() => null) : null;
+    if (r && r.ok){ d = await r.json(); if (Array.isArray(d)) d = {rows:d}; d.updated = d.updated || r.headers.get('last-modified') || new Date().toISOString(); }
+    else { r = await fetch('inv.enc.json', {cache:'no-store'}).catch(() => null); if (r && r.ok) d = await decryptObj(await r.json(), S.pass); }
+    if (!d){ r = await fetch('inv.json', {cache:'no-store'}).catch(() => null); if (r && r.ok) d = await r.json(); }
     if (!d) throw new Error('找不到庫存資料檔。');
     IV.rows = d.rows || []; IV.updated = d.updated || '';
     IV.rows.forEach(r => { if (['A3區', 'A3', '2樓暫放區', 'A3區(2樓暫放區)'].includes(r[5])) r[5] = 'A3(2樓暫放區)'; });
@@ -1692,9 +1813,9 @@ function render(){
   killCharts();
   S.mod = S.mod || recall('mod') || 'sales';
   document.querySelectorAll('#mods [data-mod]').forEach(b => b.setAttribute('aria-current', b.dataset.mod === S.mod));
-  const inv = S.mod === 'inv' || S.mod === 'ord';
+  const inv = S.mod === 'inv' || S.mod === 'ord' || S.mod === 'pur';
   $('#tabs').hidden = inv || !S.A; ['label[for=selYear]', 'label[for=selRep]', '#btnUpload'].forEach(q => { const el = document.querySelector(q); if (el) el.hidden = inv; });
-  if (S.mod === 'ord'){ $('#main').onclick = null; $('#main').dataset.tab = 'ord'; vOrd(); postRender(); return; }
+  if (S.mod === 'ord' || S.mod === 'pur'){ $('#main').onclick = null; $('#main').dataset.tab = S.mod; (S.mod === 'ord' ? vOrd : vPur)(); postRender(); return; }
   if (inv){ $('#main').onclick = null; $('#main').dataset.tab = 'inv'; vInv(); return; }
   $('#main').onclick = null;
   document.querySelectorAll('.tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === topOf(S.tab)));
@@ -1896,69 +2017,171 @@ function vRep(){
   mk('cRepTier', 'bar', {labels:trs.map(x => x.rep), datasets:['A', 'B', 'C'].map(t => barDs(t + ' 級', trs.map(x => x.t[t]), css('--t' + t), {borderWidth:{top:0,bottom:0,left:0,right:2}, borderSkipped:false}))}, baseOpts({horizontal:true, stacked:true, count:true, unit:' 位'}));
 }
 
-/* ---------- 訂單（orders.enc.json：三家公司訂單明細，外幣已換台幣） ---------- */
-const OD = {data:null, loading:false, err:'', rep:'', q:'', openOnly:true, more:30};
+/* ---------- 訂單（orders.enc.json）、採購（purch.enc.json）：三家公司合併，外幣已換台幣 ---------- */
+const OD = {data:null, loading:false, err:'', rep:'', q:'', y:null, more:30, open:new Set()};
+const PU = {data:null, loading:false, err:'', q:'', y:null, more:30, open:new Set()};
+async function encLoad(name){
+  let r = await fetch(name + '.enc.json', {cache:'no-store'}).catch(() => null);
+  if (r && r.ok) return await decryptObj(await r.json(), S.pass);
+  throw new Error(`找不到資料檔（${name}.enc.json）。`);
+}
 async function odLoad(){
   if (OD.loading || OD.data) return; OD.loading = true; OD.err = '';
   try{
-    let r = await fetch('orders.enc.json', {cache:'no-store'}).catch(() => null), d = null;
-    if (r && r.ok) d = await decryptObj(await r.json(), S.pass);
-    else { r = await fetch('orders.json', {cache:'no-store'}).catch(() => null); if (r && r.ok) d = await r.json(); }
-    if (!d) throw new Error('找不到訂單資料檔（orders.enc.json）。');
-    OD.data = d;
+    const d = await encLoad('orders');
+    const docs = d.docs.map(r => ({doc:r[0], d:r[1], comp:r[2], cust:r[3], cid:r[4], rep:r[5] || '（未填）', due:r[6], mnote:r[7], a:r[8], open:r[9], pur:r[10], cost:r[11], cov:r[12], rev:r[13], unres:r[14], lines:[]}));
+    const by = new Map(docs.map(o => [o.doc, o]));
+    for (const l of d.lines){ const o = by.get(l[0]); if (o) o.lines.push({code:l[1], name:l[2], qty:l[3], a:l[4], open:l[5], st:l[6]}); }
+    OD.data = {to:d.to, asof:d.asof, docs, by};
   }catch(e){ OD.err = e.message || '資料打不開'; }
-  OD.loading = false; if (S.mod === 'ord') render();
+  OD.loading = false; if (S.mod === 'ord' || S.mod === 'pur') render();
+}
+async function puLoad(){
+  if (PU.loading || PU.data) return; PU.loading = true; PU.err = '';
+  try{
+    const d = await encLoad('purch');
+    const docs = d.docs.map(r => ({doc:r[0], d:r[1], comp:r[2], vendor:r[3], bill:r[4], memo:r[5], a:r[6], ords:r[7], fx:r[8], ship:r[9] || 0, lines:[]}));
+    const by = new Map(docs.map(o => [o.doc, o]));
+    for (const l of d.lines){ const o = by.get(l[0]); if (o) o.lines.push({name:l[1], qty:l[2], unit:l[3], price:l[4], a:l[5]}); }
+    PU.data = {to:d.to, docs, by};
+  }catch(e){ PU.err = e.message || '資料打不開'; }
+  PU.loading = false; if (S.mod === 'ord' || S.mod === 'pur') render();
+}
+const rocDay = d => d ? `${+d.slice(0, 4) - 1911}/${d.slice(5, 7)}/${d.slice(8, 10)}` : '';
+const daysBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / 864e5);
+const yrSel = (id, ys, cur) => `<select id="${id}" aria-label="年度">${ys.map(y => `<option value="${y}" ${y === cur ? 'selected' : ''}>${y - 1911} 年</option>`).join('')}</select>`;
+const COMP3 = ['東亞口', '東亞和', '三可'], COMPC = ['--s1', '--s2', '--s3'];
+
+/* 一張訂單的細節：品項、連到的採購單、估算成本 */
+function odDetail(o){
+  const P = PU.data, nf = v => nf0.format(Math.round(v || 0));
+  const ln = o.lines.filter(l => l.a || !l.code.startsWith('PR') || l.code === 'PR46').map(l => `<tr><td class="l">${esc(l.code)}</td><td class="l" style="white-space:normal">${esc(l.name)}</td><td>${l.qty != null ? nf(l.qty) : ''}</td><td>${l.a ? nf(l.a) : '<span class="mut">—</span>'}</td><td class="l">${l.open > 0.5 ? `<span class="down">未交 ${nf(l.open)}</span>` : esc(l.st || '')}</td></tr>`).join('');
+  const pur = o.pur.map(([d, how]) => { const p = P && P.by.get(d);
+    return `<tr><td class="l"><a href="#" data-pdoc="${esc(d)}">${esc(d)}</a></td><td class="l">${p ? rocDay(p.d) : ''}</td><td class="l">${p ? esc(p.vendor) : ''}</td><td class="l" style="white-space:normal">${p ? esc(p.lines.filter(l => l.a).slice(0, 2).map(l => l.name).join('、')) : ''}</td><td>${p ? nf(p.a) : ''}</td><td class="l"><span class="pill ${how.includes('撥庫存') ? 'pB' : how.includes('印刷') ? 'pC' : 'pA'}">${esc(how)}</span></td></tr>`; }).join('');
+  let costTxt;
+  if (o.rev > 0 && o.cov >= o.rev * .95){ const m = (o.cov - o.cost) / o.cov; costTxt = `從採購單估算成本 <b>${nf(o.cost)}</b> 元，品項金額 ${nf(o.cov)} 元，<b class="${m < .15 ? 'down' : 'up'}">毛利約 ${pct(m, 0)}</b>`; }
+  else if (o.cov > 0){ costTxt = `只有部分品項找得到採購單（${pct(o.cov / o.rev, 0)} 的金額），這部分成本 ${nf(o.cost)} 元；其他品項可能是用庫存或 114 年以前的採購`; }
+  else costTxt = '找不到對應的採購單（可能是用庫存、或 114 年以前的採購）';
+  const fxp = o.pur.filter(([d]) => P && P.by.get(d) && P.by.get(d).fx === 'unknown').map(([d]) => d), fxk = o.pur.some(([d]) => P && P.by.get(d) && P.by.get(d).fx && P.by.get(d).fx !== 'unknown');
+  const notes = [fxk ? '有進口（外幣）的採購單，成本已換成台幣並加上海運' : '', fxp.length ? `<span class="down">${fxp.map(esc).join('、')} 是外幣報價，還沒換成台幣，成本沒算進去</span>` : '', o.mnote != null ? `業助在訂單備註寫的利潤：<b>${o.mnote}%</b>` : '', o.unres.length ? `撥庫存用到 115 年以前的採購單：${o.unres.map(esc).join('、')}（沒有資料）` : ''].filter(Boolean).join('<br>');
+  return `<div style="padding:6px 4px 10px;display:grid;gap:10px">
+    <div>${costTxt}${notes ? '<br>' + notes : ''}</div>
+    <div class="tw"><table><thead><tr><th class="l">貨品編號</th><th class="l">品名</th><th>數量</th><th>金額</th><th class="l">交貨</th></tr></thead><tbody>${ln}</tbody></table></div>
+    ${o.pur.length ? `<div class="tw"><table><thead><tr><th class="l">採購單</th><th class="l">日期</th><th class="l">廠商</th><th class="l">品項</th><th>採購金額</th><th class="l">怎麼找到的</th></tr></thead><tbody>${pur}</tbody></table></div>` : ''}
+    <p class="note" style="margin:0">「撥庫存」是訂單備註寫的撥庫存單號；「品名相同」是採購品名和訂單一模一樣、日期接近；「印刷」是同產品名的印刷加工。成本只是用採購單價估算，不含運費、損耗和公司費用。</p></div>`;
+}
+function puDetail(p){
+  const nf = v => nf0.format(Math.round(v || 0));
+  const ln = p.lines.map(l => `<tr><td class="l" style="white-space:normal">${esc(l.name)}</td><td>${l.qty != null ? nf(l.qty) : ''}</td><td class="l">${esc(l.unit || '')}</td><td>${l.price != null ? (+l.price).toLocaleString('zh-TW', {maximumFractionDigits:4}) : ''}</td><td>${l.a ? nf(l.a) : '<span class="mut">—</span>'}</td></tr>`).join('');
+  const od = OD.data, ords = p.ords.map(([d, how]) => { const o = od && od.by.get(d);
+    return `<tr><td class="l"><a href="#" data-odoc="${esc(d)}">${esc(d)}</a></td><td class="l">${o ? rocDay(o.d) : ''}</td><td class="l">${o ? esc(o.cust) : ''}</td><td class="l">${o ? esc(o.rep) : ''}</td><td>${o ? nf(o.a) : ''}</td><td class="l">${esc(how)}</td></tr>`; }).join('');
+  return `<div style="padding:6px 4px 10px;display:grid;gap:10px">
+    ${p.fx === 'unknown' ? '<div class="down">這家廠商是外幣報價，還不知道是哪種外幣，金額還沒換成台幣，所以不拿來算成本。</div>' : p.fx ? `<div>外幣報價（${esc(p.fx.replace(' ', '，匯率 '))}），下面的單價是外幣、金額已換成台幣。算訂單成本時另加海運（PET 瓶 ×1.3、其他 ×1.25），這張約 <b>${nf0.format(p.ship)}</b> 元。</div>` : ''}
+    ${p.memo || p.bill ? `<div>${p.bill ? `發票開立：${esc(p.bill)}　` : ''}${p.memo ? `備註：${esc(p.memo)}` : ''}</div>` : ''}
+    <div class="tw"><table><thead><tr><th class="l">品名</th><th>數量</th><th class="l">單位</th><th>單價${p.fx && p.fx !== 'unknown' ? '（' + esc(p.fx.split(' ')[0]) + '）' : ''}</th><th>金額（台幣）</th></tr></thead><tbody>${ln}</tbody></table></div>
+    ${p.ords.length ? `<div class="tw"><table><thead><tr><th class="l">用在哪張訂單</th><th class="l">接單日</th><th class="l">客戶</th><th class="l">業務</th><th>訂單金額</th><th class="l">怎麼找到的</th></tr></thead><tbody>${ords}</tbody></table></div>` : '<div class="mut">找不到用這張採購單的訂單（可能是備庫存、或訂單在 113 年以前）</div>'}</div>`;
 }
 function vOrd(){
   const M = $('#main');
   if (!OD.data){ if (!OD.loading && !OD.err) setTimeout(odLoad, 0); M.innerHTML = card('訂單', `<div class="empty">${esc(OD.err || '訂單資料載入中…')}</div>`); return; }
-  const D = OD.data, all = D.rows.map(r => ({d:r[0], comp:r[1], doc:r[2], cust:r[3], cid:r[4], rep:r[5] || '（未填）', code:r[6], name:r[7], qty:r[8], a:r[9], st:r[10], open:r[11], fee:r[12]}));
-  const reps = [...new Set(all.map(x => x.rep))].sort((a, b) => a.localeCompare(b, 'zh-TW'));
-  const L = all.filter(x => !OD.rep || x.rep === OD.rep), A = L.filter(x => !x.fee);   // 打樣費不算接單
-  const yr = D.to ? +D.to.slice(0, 4) : new Date().getFullYear(), lastM = D.to ? +D.to.slice(5, 7) : 12, today = new Date(D.asof || D.to);
-  const mon = x => +x.d.slice(5, 7), w = v => bigS(v);
-  const tot = isum(A, x => x.a), curM = isum(A.filter(x => mon(x) === lastM), x => x.a), prevM = isum(A.filter(x => mon(x) === lastM - 1), x => x.a);
-  // 單據層級
-  const docs = new Map(); for (const x of L){ let o = docs.get(x.doc); if (!o){ o = {doc:x.doc, d:x.d, comp:x.comp, cust:x.cust, cid:x.cid, rep:x.rep, a:0, open:0, its:[]}; docs.set(x.doc, o); } o.a += x.fee ? 0 : x.a; o.open += x.open || 0; o.its.push(x); }
-  const openDocs = [...docs.values()].filter(o => o.open > 0.5).sort((a, b) => a.d.localeCompare(b.d));
-  const openAmt = isum(openDocs, o => o.open);
-  const age = o => Math.round((today - new Date(o.d)) / 864e5);
+  if (!PU.data && !PU.loading && !PU.err) setTimeout(puLoad, 0);
+  const D = OD.data, ys = [...new Set(D.docs.map(o => +o.d.slice(0, 4)))].sort((a, b) => b - a);
+  if (!OD.y || !ys.includes(OD.y)) OD.y = ys[0];
+  const reps = [...new Set(D.docs.map(o => o.rep))].sort((a, b) => a.localeCompare(b, 'zh-TW'));
+  const all = D.docs.filter(o => !OD.rep || o.rep === OD.rep), Y = all.filter(o => +o.d.slice(0, 4) === OD.y);
+  const lastM = Math.max(1, ...Y.map(o => +o.d.slice(5, 7))), mon = o => +o.d.slice(5, 7), w = v => bigS(v);
+  const tot = isum(Y, o => o.a), curM = isum(Y.filter(o => mon(o) === lastM), o => o.a), prevM = isum(Y.filter(o => mon(o) === lastM - 1), o => o.a);
+  const PY = all.filter(o => +o.d.slice(0, 4) === OD.y - 1 && mon(o) <= lastM), pyTot = isum(PY, o => o.a);
+  const asof = D.to || D.asof, openDocs = all.filter(o => o.open > 0.5).sort((a, b) => (a.due || '9') .localeCompare(b.due || '9') || a.d.localeCompare(b.d));
+  const openAmt = isum(openDocs, o => o.open), overdue = openDocs.filter(o => o.due && o.due < asof);
   const kp = [
-    kpiTile(`${yr} 年接單（1–${lastM} 月）`, w(tot), `平均每月 ${w(tot / lastM)}`),
+    kpiTile(`${OD.y - 1911} 年接單（1–${lastM} 月）`, w(tot), pyTot ? `去年同期 ${w(pyTot)}，<span class="${tot >= pyTot ? 'up' : 'down'}">${sgn(tot - pyTot)}</span>` : `平均每月 ${w(tot / lastM)}`),
     kpiTile(`${lastM} 月接單`, w(curM), prevM ? `${lastM - 1} 月 ${w(prevM)}，<span class="${curM >= prevM ? 'up' : 'down'}">${sgn(curM - prevM)}</span>` : ''),
-    kpiTile('還沒交完的訂單', w(openAmt), `${openDocs.length} 張單；最久一張已 ${openDocs.length ? age(openDocs[0]) : 0} 天`),
-    kpiTile('接單張數', `${nf0.format(new Set(A.map(x => x.doc)).size)} 張`, `${new Set(A.map(x => x.cust)).size} 位客戶下單`)].join('');
-  // 每月接單（依公司疊起來）
-  const comps = ['東亞口', '東亞和', '三可'], ms = Array.from({length:lastM}, (_, i) => i + 1);
-  // 業務 × 月
-  const repT = reps.filter(r => !OD.rep || r === OD.rep).map(r => ({r, m:ms.map(m => isum(A.filter(x => x.rep === r && mon(x) === m), x => x.a))})).map(o => ({...o, t:isum(o.m, v => v)})).sort((a, b) => b.t - a.t);
+    kpiTile('還沒交完的訂單', w(openAmt), `${openDocs.length} 張；<span class="${overdue.length ? 'down' : ''}">已過交期 ${overdue.length} 張 ${w(isum(overdue, o => o.open))}</span>`),
+    kpiTile('接單張數', `${nf0.format(Y.length)} 張`, `${new Set(Y.map(o => o.cust)).size} 位客戶下單`)].join('');
+  const ms = Array.from({length:lastM}, (_, i) => i + 1);
+  const repT = reps.filter(r => !OD.rep || r === OD.rep).map(r => ({r, m:ms.map(m => isum(Y.filter(o => o.rep === r && mon(o) === m), o => o.a))})).map(o => ({...o, t:isum(o.m, v => v)})).filter(o => o.t).sort((a, b) => b.t - a.t);
   const repTbl = `<div class="tw"><table><thead><tr><th class="l">業務</th>${ms.map(m => `<th>${m} 月</th>`).join('')}<th>合計</th></tr></thead><tbody>${repT.map(o => `<tr><td class="l">${esc(o.r)}</td>${o.m.map(v => `<td>${v ? wan(v) : '<span class="mut">—</span>'}</td>`).join('')}<td><b>${wan(o.t)}</b></td></tr>`).join('')}${repT.length > 1 ? `<tr style="font-weight:700;background:var(--panel-2)"><td class="l">合計</td>${ms.map(m => `<td>${wan(isum(repT, o => o.m[m - 1]))}</td>`).join('')}<td>${wan(tot)}</td></tr>` : ''}</tbody></table></div>`;
-  // 未交訂單
-  const q = OD.q.trim().toLowerCase(), hit = o => !q || [o.doc, o.cust, ...o.its.map(x => x.code + ' ' + x.name)].join(' ').toLowerCase().includes(q);
-  const ol = openDocs.filter(hit);
-  const itemsTxt = o => { const op = o.its.filter(x => (x.open || 0) > 0.5); const t = (op.length ? op : o.its).slice(0, 2).map(x => x.name || x.code); return esc(t.join('、')) + (o.its.length > 2 ? ` 等 ${o.its.length} 項` : ''); };
   const custCell = o => o.cid ? `<a href="#" data-cid="${esc(o.cid)}" class="clink">${esc(o.cust)}</a>` : esc(o.cust);
-  const openTbl = `<div class="ivbar" style="margin-bottom:10px"><input type="search" id="odQ" placeholder="搜尋單號、客戶、品名" value="${esc(OD.q)}" autocomplete="off"></div>
-    <div class="tw"><table><thead><tr><th class="l">接單日</th><th>已過</th><th class="l">單號</th><th class="l">客戶</th><th class="l">業務</th><th>訂單金額</th><th>還沒交</th><th class="l">品項</th></tr></thead><tbody>${ol.slice(0, OD.more).map(o => { const g = age(o);
-      return `<tr><td class="l">${o.d.replace(/-/g, '/')}</td><td class="${g > 90 ? 'down' : ''}">${g} 天</td><td class="l">${esc(o.doc)}<div class="mut" style="font-size:13px">${esc(o.comp)}</div></td><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${nf0.format(Math.round(o.a))}</td><td><b>${nf0.format(Math.round(o.open))}</b></td><td class="l" style="white-space:normal;min-width:220px">${itemsTxt(o)}</td></tr>`; }).join('') || '<tr><td colspan="8" class="empty">沒有符合的未交訂單</td></tr>'}</tbody></table></div>
-    ${ol.length > OD.more ? `<div style="display:flex;justify-content:center;margin-top:10px"><button type="button" id="odMore">再顯示 30 張（還有 ${ol.length - OD.more} 張）</button></div>` : ''}`;
-  // 客戶排行
-  const cm = new Map(); for (const x of A){ let o = cm.get(x.cust); if (!o){ o = {cust:x.cust, cid:x.cid, rep:x.rep, a:0, n:new Set(), open:0, last:''}; cm.set(x.cust, o); } o.a += x.a; o.n.add(x.doc); o.open += x.open || 0; if (x.d > o.last) o.last = x.d; }
+  const margin = o => o.rev > 0 && o.cov >= o.rev * .95 ? `<span class="${(o.cov - o.cost) / o.cov < .15 ? 'down' : ''}">${pct((o.cov - o.cost) / o.cov, 0)}</span>` : o.cov > 0 ? '<span class="mut">部分</span>' : '<span class="mut">—</span>';
+  const row = (o, cols) => { const op = OD.open.has(o.doc);
+    return `<tr class="clk${op ? ' open' : ''}" data-od="${esc(o.doc)}">${cols(o)}</tr>${op ? `<tr class="sub"><td colspan="${cols(o).split('<td').length - 1}" class="l" style="white-space:normal">${odDetail(o)}</td></tr>` : ''}`; };
+  const openCols = o => { const late = o.due && o.due < asof, g = daysBetween(o.d, asof);
+    return `<td class="l">${rocDay(o.d)}<div class="mut" style="font-size:13px">已過 ${g} 天</div></td><td class="l ${late ? 'down' : ''}">${o.due ? rocDay(o.due) + (late ? '<div style="font-size:13px">已過交期</div>' : '') : '<span class="mut">沒寫</span>'}</td><td class="l">${esc(o.doc)}<div class="mut" style="font-size:13px">${esc(o.comp)}</div></td><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${nf0.format(o.a)}</td><td><b>${nf0.format(o.open)}</b></td><td class="l">${o.pur.length ? o.pur.length + ' 張' : '<span class="mut">—</span>'}</td>`; };
+  const q = OD.q.trim().toLowerCase(), hit = o => !q || [o.doc, o.cust, o.rep, ...o.lines.map(l => l.code + ' ' + l.name), ...o.pur.map(p => p[0])].join(' ').toLowerCase().includes(q);
+  const ol = openDocs.filter(hit);
+  const openTbl = `<div class="tw"><table><thead><tr><th class="l">接單日</th><th class="l">交期</th><th class="l">單號</th><th class="l">客戶</th><th class="l">業務</th><th>訂單金額</th><th>還沒交</th><th class="l">採購單</th></tr></thead><tbody>${ol.slice(0, OD.more).map(o => row(o, openCols)).join('') || '<tr><td colspan="8" class="empty">沒有符合的未交訂單</td></tr>'}</tbody></table></div>
+    ${ol.length > OD.more ? `<div style="display:flex;justify-content:center;margin-top:10px"><button type="button" class="odMore">再顯示 30 張（還有 ${ol.length - OD.more} 張）</button></div>` : ''}`;
+  const sl = (q ? all : Y).filter(hit).sort((a, b) => b.d.localeCompare(a.d));
+  const qCols = o => `<td class="l">${rocDay(o.d)}</td><td class="l">${esc(o.doc)}<div class="mut" style="font-size:13px">${esc(o.comp)}</div></td><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${nf0.format(o.a)}</td><td class="l">${o.open > 0.5 ? '<span class="down">未交完</span>' : '已交完'}</td><td class="l">${o.pur.length ? o.pur.length + ' 張' : '<span class="mut">—</span>'}</td><td>${margin(o)}</td><td>${o.mnote != null ? o.mnote + '%' : '<span class="mut">—</span>'}</td>`;
+  const sTbl = `<div class="tw"><table><thead><tr><th class="l">接單日</th><th class="l">單號</th><th class="l">客戶</th><th class="l">業務</th><th>金額</th><th class="l">交貨</th><th class="l">採購單</th><th>估算毛利</th><th>業助寫的利潤</th></tr></thead><tbody>${sl.slice(0, 40).map(o => row(o, qCols)).join('') || '<tr><td colspan="9" class="empty">找不到</td></tr>'}</tbody></table></div>${sl.length > 40 ? `<p class="note">共 ${sl.length} 張，只顯示最近 40 張；可以用上面的搜尋縮小範圍。</p>` : ''}`;
+  const cm = new Map(); for (const o of Y){ let c = cm.get(o.cust); if (!c){ c = {cust:o.cust, cid:o.cid, rep:o.rep, a:0, n:0, open:0, last:''}; cm.set(o.cust, c); } c.a += o.a; c.n++; c.open += o.open || 0; if (o.d > c.last) c.last = o.d; }
   const top = [...cm.values()].sort((a, b) => b.a - a.a).slice(0, 20);
-  const topTbl = `<div class="tw"><table><thead><tr><th class="l">客戶</th><th class="l">業務</th><th>接單張數</th><th>接單金額</th><th>還沒交</th><th class="l">最近下單</th></tr></thead><tbody>${top.map(o => `<tr><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${o.n.size}</td><td><b>${wan(o.a)}</b></td><td>${o.open > 0.5 ? wan(o.open) : '<span class="mut">—</span>'}</td><td class="l">${o.last.replace(/-/g, '/')}</td></tr>`).join('')}</tbody></table></div>`;
-  M.innerHTML = `<section class="card" style="gap:10px"><div class="flex"><h2>訂單</h2><span class="note">三家公司合併・資料到 ${esc((D.to || '').replace(/-/g, '/'))}</span></div>
-      <div class="ivbar"><select id="odRep" aria-label="業務"><option value="">全部業務</option>${reps.map(r => `<option ${r === OD.rep ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></div></section>
+  const topTbl = `<div class="tw"><table><thead><tr><th class="l">客戶</th><th class="l">業務</th><th>接單張數</th><th>接單金額</th><th>還沒交</th><th class="l">最近下單</th></tr></thead><tbody>${top.map(o => `<tr><td class="l">${custCell(o)}</td><td class="l">${esc(o.rep)}</td><td>${o.n}</td><td><b>${wan(o.a)}</b></td><td>${o.open > 0.5 ? wan(o.open) : '<span class="mut">—</span>'}</td><td class="l">${rocDay(o.last)}</td></tr>`).join('')}</tbody></table></div>`;
+  M.innerHTML = `<section class="card" style="gap:10px"><div class="flex"><h2>訂單</h2><span class="note">三家公司合併・資料到 ${esc(rocDay(D.to))}</span></div>
+      <div class="ivbar">${yrSel('odY', ys, OD.y)}<select id="odRep" aria-label="業務"><option value="">全部業務</option>${reps.map(r => `<option ${r === OD.rep ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select><input type="search" id="odQ" placeholder="搜尋單號、客戶、品名、採購單號" value="${esc(OD.q)}" autocomplete="off"></div></section>
     <div class="kpis">${kp}</div>
-    ${card(`${yr} 年每月接單`, legendHtml(comps.map((c, i) => [c, css(['--s1', '--s2', '--s3'][i])])) + canvas('cOrdM'), '依接單日期；不含打樣費、未扣 3%')}
+    ${q ? card(`搜尋「${esc(OD.q)}」的訂單（${sl.length} 張）`, sTbl, '點一張訂單看品項、用了哪些採購單、成本和毛利') : ''}
+    ${card(`還沒交完的訂單（${ol.length} 張）`, openTbl, '交期最早的排前面；紅色是已過交期還沒交完。點一張看品項和採購單')}
+    ${card(`${OD.y - 1911} 年每月接單`, legendHtml(COMP3.map((c, i) => [c, css(COMPC[i])])) + canvas('cOrdM'), '依接單日期；不含打樣費、未扣 3%')}
     ${card('各業務每月接單（萬）', repTbl)}
-    ${card(`還沒交完的訂單（${ol.length} 張）`, openTbl, '最久的排前面；超過 90 天標紅色，可以優先追進度')}
-    ${card(`${yr} 年接單前 20 名客戶`, topTbl)}
-    <p class="note">金額未稅；人民幣訂單用同客戶銷貨的匯率換成台幣。業務依訂單上的業務員／單據備註。</p>`;
-  mk('cOrdM', 'bar', {labels:ms.map(m => m + ' 月'), datasets:comps.map((c, i) => barDs(c, ms.map(m => isum(A.filter(x => x.comp === c && mon(x) === m), x => x.a)), css(['--s1', '--s2', '--s3'][i]), {stack:'s'}))}, baseOpts({stacked:true}));
+    ${q ? '' : card(`${OD.y - 1911} 年訂單（${Y.length} 張）`, sTbl, '最近的排前面；點一張看品項、用了哪些採購單、成本和毛利')}
+    ${card(`${OD.y - 1911} 年接單前 20 名客戶`, topTbl)}
+    <p class="note">金額未稅；人民幣訂單用同客戶銷貨的匯率換成台幣。業務依訂單上的業務員／單據備註。「估算毛利」是用 115 年採購單的單價推算，只在全部品項都找得到採購單時顯示。</p>`;
+  mk('cOrdM', 'bar', {labels:ms.map(m => m + ' 月'), datasets:COMP3.map((c, i) => barDs(c, ms.map(m => isum(Y.filter(o => o.comp === c && mon(o) === m), o => o.a)), css(COMPC[i]), {stack:'s'}))}, baseOpts({stacked:true}));
+  $('#odY').onchange = e => { OD.y = +e.target.value; OD.more = 30; render(); };
   $('#odRep').onchange = e => { OD.rep = e.target.value; OD.more = 30; render(); };
-  const qi = $('#odQ'); if (qi) qi.oninput = () => { OD.q = qi.value; clearTimeout(OD.t); OD.t = setTimeout(() => { const p = qi.selectionStart; render(); const n = $('#odQ'); if (n){ n.focus(); n.setSelectionRange(p, p); } }, 250); };
-  const mb = $('#odMore'); if (mb) mb.onclick = () => { OD.more += 30; render(); };
-  M.onclick = e => { const a = e.target.closest('[data-cid]'); if (a){ e.preventDefault(); S.mod = 'sales'; store('mod', 'sales'); openCust(a.dataset.cid); } };
+  bindQ('#odQ', v => { OD.q = v; });
+  M.onclick = e => {
+    const c = e.target.closest('[data-cid]'); if (c){ e.preventDefault(); openCust(c.dataset.cid); return; }
+    const pd = e.target.closest('[data-pdoc]'); if (pd){ e.preventDefault(); S.mod = 'pur'; PU.q = pd.dataset.pdoc; PU.open = new Set([pd.dataset.pdoc]); render(); window.scrollTo(0, 0); return; }
+    if (e.target.closest('.odMore')){ OD.more += 30; render(); return; }
+    const tr = e.target.closest('tr[data-od]'); if (tr && !e.target.closest('a')){ const d = tr.dataset.od; OD.open.has(d) ? OD.open.delete(d) : OD.open.add(d); render(); }
+  };
+}
+function bindQ(sel, set){
+  const qi = $(sel); if (!qi) return;
+  qi.oninput = () => { set(qi.value); clearTimeout(qi._t); qi._t = setTimeout(() => { const p = qi.selectionStart; render(); const n = $(sel); if (n){ n.focus(); try{ n.setSelectionRange(p, p); }catch(e){} } }, 300); };
+}
+function vPur(){
+  const M = $('#main');
+  if (!PU.data){ if (!PU.loading && !PU.err) setTimeout(puLoad, 0); M.innerHTML = card('採購', `<div class="empty">${esc(PU.err || '採購資料載入中…')}</div>`); return; }
+  if (!OD.data && !OD.loading && !OD.err) setTimeout(odLoad, 0);
+  const D = PU.data, ys = [...new Set(D.docs.map(p => +p.d.slice(0, 4)))].sort((a, b) => b - a);
+  if (!PU.y || !ys.includes(PU.y)) PU.y = ys[0];
+  const Y = D.docs.filter(p => +p.d.slice(0, 4) === PU.y), mon = p => +p.d.slice(5, 7), lastM = Math.max(1, ...Y.map(mon)), w = v => bigS(v);
+  const tot = isum(Y, p => p.a), curM = isum(Y.filter(p => mon(p) === lastM), p => p.a), prevM = isum(Y.filter(p => mon(p) === lastM - 1), p => p.a);
+  const linked = Y.filter(p => p.ords.length);
+  const kp = [
+    kpiTile(`${PU.y - 1911} 年採購（1–${lastM} 月）`, w(tot), `平均每月 ${w(tot / lastM)}`),
+    kpiTile(`${lastM} 月採購`, w(curM), prevM ? `${lastM - 1} 月 ${w(prevM)}，<span class="${curM <= prevM ? 'up' : 'down'}">${sgn(curM - prevM)}</span>` : ''),
+    kpiTile('採購單張數', `${nf0.format(Y.length)} 張`, `${new Set(Y.map(p => p.vendor)).size} 家廠商`),
+    kpiTile('找得到訂單的採購單', `${nf0.format(linked.length)} 張`, `金額 ${w(isum(linked, p => p.a))}（${pct(isum(linked, p => p.a) / (tot || 1), 0)}）`)].join('');
+  const ms = Array.from({length:lastM}, (_, i) => i + 1);
+  const vm = new Map(); for (const p of Y){ let v = vm.get(p.vendor); if (!v){ v = {vendor:p.vendor, a:0, n:0, last:'', comps:new Set()}; vm.set(p.vendor, v); } v.a += p.a; v.n++; v.comps.add(p.comp); if (p.d > v.last) v.last = p.d; }
+  const top = [...vm.values()].sort((a, b) => b.a - a.a).slice(0, 20);
+  const topTbl = `<div class="tw"><table><thead><tr><th class="l">廠商</th><th>採購張數</th><th>採購金額</th><th>占比</th><th class="l">公司</th><th class="l">最近採購</th></tr></thead><tbody>${top.map(v => `<tr class="clk" data-vq="${esc(v.vendor)}"><td class="l">${esc(v.vendor)}</td><td>${v.n}</td><td><b>${wan(v.a)}</b></td><td>${pct(v.a / (tot || 1))}</td><td class="l">${esc([...v.comps].join('、'))}</td><td class="l">${rocDay(v.last)}</td></tr>`).join('')}</tbody></table></div>`;
+  const q = PU.q.trim().toLowerCase(), hit = p => !q || [p.doc, p.vendor, p.memo || '', ...p.lines.map(l => l.name), ...p.ords.map(o => o[0])].join(' ').toLowerCase().includes(q);
+  const L = (q ? D.docs : Y).filter(hit).sort((a, b) => b.d.localeCompare(a.d));
+  const cols = p => `<td class="l">${rocDay(p.d)}</td><td class="l">${esc(p.doc)}<div class="mut" style="font-size:13px">${esc(p.comp)}</div></td><td class="l">${esc(p.vendor)}${p.fx ? ` <span class="pill pC">${p.fx === 'unknown' ? '外幣' : esc(p.fx.split(' ')[0])}</span>` : ''}</td><td class="l" style="white-space:normal;min-width:200px">${esc(p.lines.filter(l => l.a).slice(0, 2).map(l => l.name).join('、'))}</td><td><b>${nf0.format(p.a)}</b></td><td class="l">${p.ords.length ? p.ords.map(o => esc(o[0])).slice(0, 2).join('、') + (p.ords.length > 2 ? ' 等' : '') : '<span class="mut">—</span>'}</td>`;
+  const lst = `<div class="tw"><table><thead><tr><th class="l">日期</th><th class="l">採購單</th><th class="l">廠商</th><th class="l">品項</th><th>金額</th><th class="l">用在哪張訂單</th></tr></thead><tbody>${L.slice(0, PU.more).map(p => { const op = PU.open.has(p.doc); return `<tr class="clk${op ? ' open' : ''}" data-pu="${esc(p.doc)}">${cols(p)}</tr>${op ? `<tr class="sub"><td colspan="6" class="l" style="white-space:normal">${puDetail(p)}</td></tr>` : ''}`; }).join('') || '<tr><td colspan="6" class="empty">找不到</td></tr>'}</tbody></table></div>
+    ${L.length > PU.more ? `<div style="display:flex;justify-content:center;margin-top:10px"><button type="button" class="puMore">再顯示 30 張（還有 ${L.length - PU.more} 張）</button></div>` : ''}`;
+  M.innerHTML = `<section class="card" style="gap:10px"><div class="flex"><h2>採購</h2><span class="note">三家公司合併・資料到 ${esc(rocDay(D.to))}</span></div>
+      <div class="ivbar">${yrSel('puY', ys, PU.y)}<input type="search" id="puQ" placeholder="搜尋採購單號、廠商、品名、訂單號" value="${esc(PU.q)}" autocomplete="off"></div></section>
+    <div class="kpis">${kp}</div>
+    ${card(q ? `搜尋「${esc(PU.q)}」的採購單（${L.length} 張）` : `${PU.y - 1911} 年採購單（${L.length} 張）`, lst, '最近的排前面；點一張看品項和用在哪張訂單')}
+    ${card(`${PU.y - 1911} 年每月採購`, legendHtml(COMP3.map((c, i) => [c, css(COMPC[i])])) + canvas('cPurM'), '依採購單日期；未稅')}
+    ${card(`${PU.y - 1911} 年採購前 20 名廠商`, topTbl, '點廠商看他的採購單')}
+    <p class="note">採購單依開單的公司分（東亞口 A、東亞和 B、三可 C）；發票抬頭可能是另一家，點開採購單可以看到。「用在哪張訂單」是依訂單備註的撥庫存單號、或品名完全相同自動對出來的，僅供參考。</p>`;
+  mk('cPurM', 'bar', {labels:ms.map(m => m + ' 月'), datasets:COMP3.map((c, i) => barDs(c, ms.map(m => isum(Y.filter(p => p.comp === c && mon(p) === m), p => p.a)), css(COMPC[i]), {stack:'s'}))}, baseOpts({stacked:true}));
+  $('#puY').onchange = e => { PU.y = +e.target.value; PU.more = 30; render(); };
+  bindQ('#puQ', v => { PU.q = v; PU.more = 30; });
+  M.onclick = e => {
+    const od = e.target.closest('[data-odoc]'); if (od){ e.preventDefault(); S.mod = 'ord'; OD.q = od.dataset.odoc; OD.open = new Set([od.dataset.odoc]); render(); window.scrollTo(0, 0); return; }
+    if (e.target.closest('.puMore')){ PU.more += 30; render(); return; }
+    const v = e.target.closest('tr[data-vq]'); if (v){ PU.q = v.dataset.vq; PU.more = 30; render(); window.scrollTo(0, 0); return; }
+    const tr = e.target.closest('tr[data-pu]'); if (tr && !e.target.closest('a')){ const d = tr.dataset.pu; PU.open.has(d) ? PU.open.delete(d) : PU.open.add(d); render(); }
+  };
 }
 
 /* ---------- 週月業績（perf.enc.json：每週不扣 3%、每月扣 3%） ---------- */
@@ -1972,7 +2195,7 @@ async function pfLoad(){
     if (!d) throw new Error('找不到週月業績資料檔（perf.enc.json）。');
     PF.data = d;
   }catch(e){ PF.err = e.message || '資料打不開'; }
-  PF.loading = false; if (S.tab === 'perf') render();
+  PF.loading = false; if (S.tab === 'perf' || S.tab === 'rep') render();
 }
 function vPerf(){
   const M = $('#main');
@@ -2032,7 +2255,16 @@ function fcCalc(){
   for (const y of sY){ const t = mon[y].reduce((a, b) => a + b, 0) || 1; mon[y].forEach((v, i) => share[i] += v / t / sY.length); }
   // 今年（未結束）全年預估
   let curEst = null, curAct = 0, curCum = 0;
-  if (cur){ curAct = sums[cur.y] || 0; curCum = share.slice(0, cur.m - 1).reduce((a, b) => a + b, 0) + share[cur.m - 1] * Math.min(1, (cur.d || 30) / 30); curEst = curCum > 0.3 ? curAct / curCum : null; }
+  let ob = null;   // 用未交訂單的交期估剩下的月份
+  if (cur){ curAct = sums[cur.y] || 0; curCum = share.slice(0, cur.m - 1).reduce((a, b) => a + b, 0) + share[cur.m - 1] * Math.min(1, (cur.d || 30) / 30); curEst = curCum > 0.3 ? curAct / curCum : null;
+    const fc = PF.data && PF.data.fc;
+    if (fc && fc.ratio && +fc.end.slice(0, 4) - 1911 === cur.y){
+      const pick = Object.entries(fc.rep).filter(([r]) => S.rep === '全部' || r === S.rep).map(([, v]) => v);
+      const g = k => pick.reduce((a, v) => a + (v[k] || 0), 0);
+      ob = {due:g('due'), over:g('over'), nodue:g('nodue'), next:g('next'), ratio:fc.ratio, from:fc.from, end:fc.end, dueLy:fc.due_ly, salesLy:fc.sales_ly};
+      ob.est = Math.max(ob.due, ob.due * ob.ratio); curEst = curAct + ob.est; ob.lo = curAct + ob.due; ob.hi = curAct + ob.due + ob.over;
+    }
+  }
   const nextY = cur ? cur.y + 1 : L + 1;
   const base = [];  // 近三年
   for (let y = nextY - 3; y < nextY; y++){ const v = (cur && y === cur.y) ? curEst : sums[y]; if (v != null && v > 0) base.push({y, v, est:!!(cur && y === cur.y)}); }
@@ -2051,7 +2283,7 @@ function fcCalc(){
   for (const y of sY){ mon[y].map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]).slice(0, 3).forEach(([, i]) => topCnt[i]++); }
   const order = share.map((s, i) => i).sort((a, b) => share[b] - share[a]);
   const lastFull = fullYs[fullYs.length - 1];
-  return {prev0:base[0].y, prev1:base[Math.max(0, base.length - 2)].y, mon, sY, share, cur, curAct, curEst, curCum, nextY, base, last, back, err, errN:errs10.length, avg, lo, hi, est, topCnt, peak:order.slice(0, 3), low:order.slice(-3).reverse(), lastFull};
+  return {ob, prev0:base[0].y, prev1:base[Math.max(0, base.length - 2)].y, mon, sY, share, cur, curAct, curEst, curCum, nextY, base, last, back, err, errN:errs10.length, avg, lo, hi, est, topCnt, peak:order.slice(0, 3), low:order.slice(-3).reverse(), lastFull};
 }
 function fcCard(){
   if (!MON.data){
@@ -2059,17 +2291,24 @@ function fcCard(){
     const msg = MON.err ? ({missing:'找不到每月資料檔（mon.enc.json）。請確認已和 index.html 一起上傳。', nopass:'每月資料有加密，請重新登入。', badpass:'每月資料的密碼和業績資料不同。'}[MON.err] || MON.err) : '每月資料載入中…';
     return card('新年度業績預估', `<div class="empty">${esc(msg)}</div>`);
   }
+  if (!PF.data && !PF.loading && !PF.err) setTimeout(pfLoad, 0);   // 訂單交期資料在 perf 檔
   const F = fcCalc(); if (!F) return card('新年度業績預估', '<div class="empty">這位業務的每月資料不夠，沒辦法預估。</div>');
   const repTxt = S.rep === '全部' ? '' : `（${esc(S.rep)}）`;
   const mList = a => a.map(i => MON_NAME[i]).join('、');
   const peakShare = F.peak.reduce((a, i) => a + F.share[i], 0);
   const tiles = `<div class="kpis" style="margin-bottom:14px">
-    ${F.cur && F.curEst ? kpiTile(`${F.cur.y} 年全年預估${repTxt}`, bigS(F.curEst), `目前已做 ${bigS(F.curAct)}，剩下約 ${bigS(Math.max(0, F.curEst - F.curAct))}`) : ''}
+    ${F.cur && F.curEst ? kpiTile(`${F.cur.y} 年全年預估${repTxt}`, bigS(F.curEst), F.ob ? `已做 ${bigS(F.curAct)}＋${+F.ob.from.slice(5, 7)} 月預計出貨 ${bigS(F.ob.est)}` : `目前已做 ${bigS(F.curAct)}，剩下約 ${bigS(Math.max(0, F.curEst - F.curAct))}`) : ''}
     ${kpiTile(`${F.nextY} 年預估${repTxt}`, bigS(F.avg), `大約在 ${bigS(F.lo)} ～ ${bigS(F.hi)} 之間（±${pct(F.err, 0)}）`)}
     ${kpiTile('平均每月', bigS(F.avg / 12), `旺季每月約 ${bigS(F.est[F.peak[0]])}，淡季約 ${bigS(F.est[F.low[0]])}`)}
     ${kpiTile('業績高峰月', mList(F.peak), `這 3 個月合計約占全年 ${pct(peakShare)}`)}
   </div>`;
-  const say = `<div class="fcsay" style="margin-bottom:12px;line-height:1.9;font-size:16px;background:var(--panel-3);border:1px solid var(--line);border-radius:12px;padding:12px 16px">
+  const O = F.ob, mm = O ? +O.from.slice(5, 7) : 0;
+  const obBox = O ? `<div class="fcsay" style="margin-bottom:12px;line-height:1.9;font-size:16px;background:var(--panel-3);border:1px solid var(--line);border-radius:12px;padding:12px 16px">
+    <b>${F.cur.y} 年怎麼估：</b>已出貨入帳 ${bigS(F.curAct)}（到 ${O.from.slice(5).replace('-', '/')} 前），加上 ${mm} 月預計出貨約 <b>${bigS(O.est)}</b>，全年約 <b>${bigS(F.curEst)}</b>。<br>
+    ${mm} 月預計出貨是看還沒交完的訂單：交期在 ${mm} 月的有 <b>${bigS(O.due)}</b>；去年同一個月實際出貨（${bigS(O.salesLy)}）是「交期在那個月的訂單」（${bigS(O.dueLy)}）的 ${O.ratio.toFixed(1)} 倍，所以抓 ${bigS(O.due)} × ${O.ratio.toFixed(1)}。<br>
+    最少約 ${bigS(O.lo)}（只算交期在 ${mm} 月的）；如果交期已過、還沒交的 ${bigS(O.over)} 也都在 ${mm} 月出完，最多約 ${bigS(O.hi)}。<br>
+    <span class="mut">另外沒寫交期的未交訂單 ${bigS(O.nodue)}、交期在明年的 ${bigS(O.next)}，沒有算進今年。</span></div>` : '';
+  const say = obBox + `<div class="fcsay" style="margin-bottom:12px;line-height:1.9;font-size:16px;background:var(--panel-3);border:1px solid var(--line);border-radius:12px;padding:12px 16px">
     <b>${F.nextY} 年預估約 ${bigS(F.avg)}</b>：以 ${F.last.y} 年${F.last.est ? '全年預估' : ''}為準。化粧品 PIF 新法規上路後很多小客人停單或觀望，所以不再和以前比較好的年度平均。<br>
     <b>範圍 ${bigS(F.lo)} ～ ${bigS(F.hi)}</b>：過去 ${F.errN} 年，用「前一年」猜「下一年」平均差 ${pct(F.err, 0)}，所以上下各抓 ${pct(F.err, 0)}。${F.back ? `<br>如果觀望的客人都回來、回到 ${F.prev0}～${F.prev1} 年的平均，約 <b>${bigS(F.back)}</b>。` : ''}<br>
     <b>業績高峰月</b>（出貨入帳的月份，不是客人下單的月份）：${F.peak.map(i => `${MON_NAME[i]}（近 ${F.sY.length} 年有 ${F.topCnt[i]} 年是前三名）`).join('、')}。<b>淡季</b>：${mList(F.low)}。</div>`;
