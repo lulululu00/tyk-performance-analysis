@@ -18,6 +18,7 @@
   --bg:#22272e; --bg-2:#1c2128; --panel:#2d333b; --panel-2:#373e47; --panel-3:#272d35;
   --ink:#e6edf3; --ink-2:#c5d1de; --ink-3:#9aa7b4;
   --line:#444c56; --line-2:#545d68; --grid:#38404a;
+  --matcha:#33402a; --matcha-b:#55683f;
   --accent:#539bf5; --accent-2:#39c5cf; --accent-ink:#ffffff; --accent-soft:rgba(83,155,245,.12);
   --bar:#539bf5; --bar-dim:#4a5563;
   --s1:#539bf5; --s2:#e0823d; --s3:#57ab5a; --s4:#39c5cf; --s5:#b083f0; --s6:#768390;
@@ -213,6 +214,8 @@ tr.clk{cursor:pointer}
 .sch-form .stbtns button{min-height:48px;font-size:17px}
 .sch-form .stbtns button[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700}
 @media (max-width:640px){.sch-item{grid-template-columns:minmax(0,1fr)}}
+.odc.done{background:var(--matcha);border-color:var(--matcha-b)}
+.odc.done>button{background:transparent;border-color:transparent}
 .drill-path{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:18px}
 .drill-path button{font-size:17px;min-height:46px}
 .drill-path .sep{color:var(--ink-3);font-size:20px}
@@ -336,6 +339,7 @@ details.rulebox .rule{border:0;padding:8px 0 0;background:none;margin:0}
 /* ================= 淺色主題（預設；跟庫存查詢同一套米白配色） ================= */
 :root[data-theme=light]{
   color-scheme:light;
+  --matcha:#e6eed6; --matcha-b:#b9c99a;
   --bg:#f7f5f0; --bg-2:#fffdf9; --panel:#fdfcf9; --panel-2:#f0ede6; --panel-3:#faf8f3;
   --ink:#2c2a26; --ink-2:#4a463f; --ink-3:#7a7468;
   --line:#e4dfd4; --line-2:#d3ccbe; --grid:#ebe6db;
@@ -2051,7 +2055,7 @@ function vRep(){
 }
 
 /* ---------- 訂單（orders.enc.json）、採購（purch.enc.json）：三家公司合併，外幣已換台幣 ---------- */
-const OD = {data:null, loading:false, err:'', rep:'', q:'', y:null, more:30, open:new Set(), dr:null, dc:null, dq:'', iq:'', dmore:24};
+const OD = {data:null, loading:false, err:'', rep:'', q:'', y:null, more:30, open:new Set(), dr:null, dc:null, dq:'', iq:'', dmore:24, showDone:false};
 const PU = {data:null, loading:false, err:'', q:'', y:null, more:30, open:new Set()};
 async function encLoad(name){
   let r = await fetch(name + '.enc.json', {cache:'no-store'}).catch(() => null);
@@ -2214,13 +2218,20 @@ function odDrill(){
   } else {
     const iq = OD.iq.trim().toLowerCase();
     const os = D.docs.filter(o => (OD.dr === '全部' || o.rep === OD.dr) && o.cust === OD.dc && (!iq || o.lines.some(l => (l.code + ' ' + l.name).toLowerCase().includes(iq)))).sort((a, b) => (b.open > 0.5) - (a.open > 0.5) || b.d.localeCompare(a.d));
-    body = `<div class="ivbar" style="margin-bottom:10px"><input type="search" id="odIq" placeholder="輸入品項找（例：CTJ300、外泌體）" value="${esc(OD.iq)}" autocomplete="off"></div>` + (os.length ? '' : '<div class="empty">這位客戶沒有這個品項的訂單</div>') + os.slice(0, 40).map(o => { const op = OD.open.has(o.doc), late = o.open > 0.5 && o.due && o.due < asof;
-      return `<div class="card" style="padding:12px 14px;margin-bottom:10px;gap:8px">
+    const ocard = o => { const op = OD.open.has(o.doc), done = o.open <= 0.5, late = !done && o.due && o.due < asof;
+      return `<div class="card odc${done ? ' done' : ''}" style="padding:12px 14px;margin-bottom:10px;gap:8px">
         <button type="button" data-od="${esc(o.doc)}" style="display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline;justify-content:space-between;text-align:left;width:100%;min-height:52px;font-size:16px">
           <span style="min-width:0">${odName(o, true)}<div class="mut" style="font-size:14px;margin-top:2px">接單 ${rocDay(o.d)}・${esc(o.doc)}・${esc(o.comp)}</div></span>
-          <span>${nf(o.a)} 元　${o.open > 0.5 ? `<span class="${late ? 'down' : ''}">還沒交 ${nf(o.open)}</span>` : '<span class="up">已交完</span>'}　${op ? '▾ 收起' : '▸ 看採購單'}</span></button>
-        ${odProg(o)}
-        ${op ? odPurProg(o) + odDetail(o, true) : ''}</div>`; }).join('') + (os.length > 40 ? `<p class="note">共 ${os.length} 張，只列最近 40 張</p>` : '');
+          <span>${nf(o.a)} 元　${done ? '<span class="up">✔ 已交完</span>' : `<span class="${late ? 'down' : ''}">還沒交 ${nf(o.open)}</span>`}　${op ? '▾ 收起' : done ? '▸ 點開' : '▸ 看採購單'}</span></button>
+        ${!done || op ? odProg(o) : ''}
+        ${op ? odPurProg(o) + odDetail(o, true) : ''}</div>`; };
+    const openO = os.filter(o => o.open > 0.5), doneO = os.filter(o => o.open <= 0.5);
+    body = `<div class="ivbar" style="margin-bottom:10px"><input type="search" id="odIq" placeholder="輸入品項找（例：CTJ300、外泌體）" value="${esc(OD.iq)}" autocomplete="off"></div>`
+      + (os.length ? '' : '<div class="empty">這位客戶沒有這個品項的訂單</div>')
+      + (os.length && !openO.length ? '<div class="up" style="font-size:17px;margin-bottom:8px">✔ 這位客戶的訂單都交完了</div>' : '')
+      + openO.map(ocard).join('')
+      + (doneO.length ? `<button type="button" class="odDoneTg" style="width:100%;min-height:52px;font-size:17px;margin:4px 0 10px;background:var(--matcha);border-color:var(--matcha-b)">${OD.showDone ? '▾ 收起已交完的訂單' : `▸ 已交完的訂單 ${doneO.length} 張（點開查看）`}</button>` : '')
+      + (OD.showDone ? doneO.slice(0, 60).map(ocard).join('') + (doneO.length > 60 ? `<p class="note">共 ${doneO.length} 張，只列最近 60 張；可以用上面的品項搜尋縮小範圍</p>` : '') : '');
   }
   return `<section class="card" style="gap:12px"><h2>一步一步找訂單</h2><p class="hint">先點業務、再點客戶（也可以直接打品項，例如 CTJ300），就能看到他的每張訂單；點一張訂單可以看用了哪些採購單、廠商交貨到哪裡</p><div class="drill-path">${path.join('')}</div>${body}</section>`;
 }
@@ -2284,8 +2295,9 @@ function vOrd(){
     const pd = e.target.closest('[data-pdoc]'); if (pd){ e.preventDefault(); S.mod = 'pur'; PU.q = pd.dataset.pdoc; PU.open = new Set([pd.dataset.pdoc]); render(); window.scrollTo(0, 0); return; }
     if (e.target.closest('.odMore')){ OD.more += 30; render(); return; }
     if (e.target.closest('.dMore')){ OD.dmore += 24; render(); return; }
+    if (e.target.closest('.odDoneTg')){ OD.showDone = !OD.showDone; render(); return; }
     const dr = e.target.closest('[data-dr]'); if (dr){ OD.dr = dr.dataset.dr || null; OD.dc = null; OD.dq = ''; OD.iq = ''; OD.dmore = 24; render(); $('.drill-path') && $('.drill-path').scrollIntoView({block:'start'}); return; }
-    const dc = e.target.closest('[data-dc]'); if (dc){ OD.dc = dc.dataset.dc || null; OD.iq = OD.dc && OD.dq && !OD.dc.toLowerCase().includes(OD.dq.trim().toLowerCase()) ? OD.dq : ''; render(); $('.drill-path') && $('.drill-path').scrollIntoView({block:'start'}); return; }
+    const dc = e.target.closest('[data-dc]'); if (dc){ OD.showDone = false; OD.dc = dc.dataset.dc || null; OD.iq = OD.dc && OD.dq && !OD.dc.toLowerCase().includes(OD.dq.trim().toLowerCase()) ? OD.dq : ''; render(); $('.drill-path') && $('.drill-path').scrollIntoView({block:'start'}); return; }
     const ob = e.target.closest('button[data-od]'); if (ob){ const d = ob.dataset.od; OD.open.has(d) ? OD.open.delete(d) : OD.open.add(d); render(); return; }
     const tr = e.target.closest('tr[data-od]'); if (tr && !e.target.closest('a')){ const d = tr.dataset.od; OD.open.has(d) ? OD.open.delete(d) : OD.open.add(d); render(); }
   };
